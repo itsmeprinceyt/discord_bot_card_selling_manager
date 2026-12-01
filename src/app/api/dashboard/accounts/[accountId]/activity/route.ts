@@ -36,7 +36,9 @@ export async function GET(
     const entityFilter = searchParams.get("entity_type");
 
     const limit = 20;
-    const offset = (page - 1) * limit;
+
+    const safeLimit = Math.max(1, Math.trunc(limit) || 1);
+    const safeOffset = Math.max(0, Math.trunc((page - 1) * limit) || 0);
 
     const pool = await getPool();
 
@@ -107,8 +109,8 @@ export async function GET(
        LEFT JOIN users u ON a.user_id = u.id
        WHERE ${whereClause}
        ORDER BY a.created_at DESC, a.id DESC
-       LIMIT ? OFFSET ?`,
-      [...queryParams, limit, offset],
+       LIMIT ${safeLimit} OFFSET ${safeOffset}`,
+      queryParams,
     );
 
     const payload: AuditLogsPayload = { logs, total, pages };

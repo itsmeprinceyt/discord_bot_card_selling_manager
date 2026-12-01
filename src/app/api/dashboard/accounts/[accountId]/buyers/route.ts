@@ -49,7 +49,9 @@ export async function GET(
     const search = searchParams.get("search") || "";
     const page = Math.max(1, parseInt(searchParams.get("page") || "1", 10));
     const limit = 20;
-    const offset = (page - 1) * limit;
+
+    const safeLimit = Math.max(1, Math.trunc(limit) || 1);
+    const safeOffset = Math.max(0, Math.trunc((page - 1) * limit) || 0);
 
     const pool = await getPool();
 
@@ -182,8 +184,8 @@ export async function GET(
        WHERE ${whereClause}
        GROUP BY b.id, b.discord_id, b.created_at
        ORDER BY b.created_at DESC
-       LIMIT ? OFFSET ?`,
-      [...filterParams, limit, offset],
+       LIMIT ${safeLimit} OFFSET ${safeOffset}`,
+      filterParams,
     );
 
     const payload = { buyers, total, pages };

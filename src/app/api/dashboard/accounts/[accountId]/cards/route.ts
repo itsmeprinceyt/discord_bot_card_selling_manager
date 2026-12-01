@@ -146,14 +146,16 @@ export async function GET(
     const total = Number(countRes[0].total);
     const pages = Math.max(1, Math.ceil(total / limit));
     const clampedPage = Math.min(page, pages);
-    const clampedOffset = (clampedPage - 1) * limit;
+
+    const safeLimit = Math.max(1, Math.trunc(limit) || 1);
+    const safeOffset = Math.max(0, Math.trunc((clampedPage - 1) * limit) || 0);
 
     const [cards] = await pool.execute<CardRow[]>(
       `SELECT id, card_code, price_tier, currency_type, status, traded_for, created_at 
        FROM cards WHERE ${whereClause} 
        ORDER BY created_at DESC 
-       LIMIT ? OFFSET ?`,
-      [...queryParams, limit, clampedOffset],
+       LIMIT ${safeLimit} OFFSET ${safeOffset}`,
+      queryParams,
     );
 
     // ── Batched orders fetch (1 query for all cards on this page) ────────
