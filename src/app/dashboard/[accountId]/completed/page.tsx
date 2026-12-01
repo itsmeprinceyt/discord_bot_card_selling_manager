@@ -22,7 +22,7 @@ import getAxiosErrorMessage from "../../../../utils/Auth/Auth.AxiosHelper";
 import { formatDateTime } from "../../../../utils/Formator/formatDateTime.util";
 import SkeletonBlock from "../../../(components)/SkeletonBlock";
 
-const BOMB_TIMER_SECONDS = 4;
+const BOMB_TIMER_SECONDS = 8;
 const STORAGE_KEY = "disc_card_mng";
 
 const REFETCH_THRESHOLD = 5;
@@ -112,36 +112,15 @@ function StatusBadge({ status }: { status: Order["status"] }) {
   );
 }
 
-function CopyButton({
-  isCopied,
-  onCopy,
-}: {
-  isCopied: boolean;
-  onCopy: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onCopy}
-      className={`transition-all duration-200 cursor-pointer ${
-        isCopied
-          ? "text-emerald-400 scale-110"
-          : "text-neutral-600 hover:text-neutral-200"
-      }`}
-      title={isCopied ? "Copied!" : "Copy card code"}
-    >
-      {isCopied ? <Check size={14} /> : <Copy size={14} />}
-    </button>
-  );
-}
-
 function BombButton({
   timer,
   isCopied,
+  disabled,
   onArm,
 }: {
   timer: number | undefined;
   isCopied: boolean;
+  disabled: boolean;
   onArm: () => void;
 }) {
   const isActive = timer !== undefined;
@@ -150,7 +129,10 @@ function BombButton({
     <button
       type="button"
       onClick={onArm}
-      className={`relative transition-all duration-200 cursor-pointer ${
+      disabled={disabled}
+      className={`relative transition-all duration-200 ${
+        disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer"
+      } ${
         isActive
           ? "text-orange-400 scale-125"
           : isCopied
@@ -402,6 +384,15 @@ export default function CompletedPage() {
     });
   }, []);
 
+  // Drop running countdowns on unmount so no toggle fires after leaving the page.
+  useEffect(() => {
+    const intervals = timerIntervalsRef.current;
+    return () => {
+      intervals.forEach((interval) => clearInterval(interval));
+      intervals.clear();
+    };
+  }, []);
+
   const loadOrders = useCallback(
     async (overridePage?: number) => {
       const targetPage = overridePage ?? page;
@@ -598,11 +589,8 @@ export default function CompletedPage() {
     cardCode: string,
     copyKey: string,
   ) => {
-    try {
-      await navigator.clipboard.writeText(cardCode);
-      flashCopied(copyKey);
-    } catch {}
-
+    // Lock the row immediately: from here until the toggle request settles, every control on the
+    // row except the card text (copy) is disabled, so the bomb cannot be re-armed mid-flight.
     clearBombTimer(orderId);
     let secondsLeft = BOMB_TIMER_SECONDS;
     setBombTimers((prev) => new Map(prev).set(orderId, secondsLeft));
@@ -629,6 +617,7 @@ export default function CompletedPage() {
           next.delete(orderId);
           return next;
         });
+        // The request itself keeps the row locked (togglingIds) until it settles.
         handleToggleDeletedRef.current(orderId);
       } else {
         setBombTimers((prev) => new Map(prev).set(orderId, secondsLeft));
@@ -636,6 +625,11 @@ export default function CompletedPage() {
     }, 1000);
 
     timerIntervalsRef.current.set(orderId, interval);
+
+    try {
+      await navigator.clipboard.writeText(cardCode);
+      flashCopied(copyKey);
+    } catch {}
   };
 
   const copyToClipboard = async (text: string, copyKey: string) => {
@@ -833,6 +827,8 @@ export default function CompletedPage() {
                       {group.orders.map((order) => {
                         const canToggleDeleted = order.status === "COMPLETED";
                         const copyKey = `desktop-${order.id}`;
+                        const rowLocked =
+                          togglingIds.has(order.id) || bombTimers.has(order.id);
                         return (
                           <tr
                             key={order.id}
@@ -842,8 +838,8 @@ export default function CompletedPage() {
                               {canToggleDeleted ? (
                                 <button
                                   onClick={() => handleToggleDeleted(order.id)}
-                                  disabled={togglingIds.has(order.id)}
-                                  className={`p-1.5 rounded cursor-pointer transition-all disabled:opacity-50 ${
+                                  disabled={rowLocked}
+                                  className={`p-1.5 rounded cursor-pointer transition-all disabled:opacity-50 disabled:cursor-not-allowed ${
                                     order.deleted
                                       ? "bg-emerald-900/40 text-emerald-400 hover:bg-emerald-900/60"
                                       : "bg-red-900/30 text-red-400 hover:bg-red-900/50"
@@ -874,19 +870,22 @@ export default function CompletedPage() {
                             </td>
                             <td className="px-4 py-3 text-neutral-100 text-xs sm:text-sm whitespace-nowrap">
                               <div className="flex items-center gap-2">
-                                <span>{order.card.card_code}</span>
-                                <CopyButton
-                                  isCopied={copiedId === copyKey}
-                                  onCopy={() =>
-                                    copyToClipboard(
-                                      order.card.card_code,
-                                      copyKey,
-                                    )
-                                  }
-                                />
+                                <button
+                                  type="button"
+                                  onClick={() => copyToClipboard(order.card.card_code, copyKey)}
+                                  title={copiedId === copyKey ? "Copied!" : "Click to copy card code"}
+                                  className={`cursor-pointer text-left transition-colors ${
+                                    copiedId === copyKey
+                                      ? "text-emerald-400"
+                                      : "text-neutral-100 hover:text-white"
+                                  }`}
+                                >
+                                  {order.card.card_code}
+                                </button>
                                 <BombButton
                                   timer={bombTimers.get(order.id)}
                                   isCopied={copiedId === copyKey}
+                                  disabled={rowLocked}
                                   onArm={() =>
                                     startBombTimer(
                                       order.id,
@@ -907,7 +906,7 @@ export default function CompletedPage() {
                               {order.status === "COMPLETED" ? (
                                 <button
                                   onClick={() => handleUndo(order.id)}
-                                  disabled={undoLoading}
+                                  disabled={undoLoading || rowLocked}
                                   className="rounded-lg border border-neutral-800 px-2 sm:px-3 py-1 text-xs text-neutral-400 transition hover:bg-neutral-800 hover:text-neutral-200 whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                                 >
                                   Undo
@@ -952,6 +951,8 @@ export default function CompletedPage() {
                     {group.orders.map((order) => {
                       const canToggleDeleted = order.status === "COMPLETED";
                       const copyKey = `mobile-${order.id}`;
+                      const rowLocked =
+                        togglingIds.has(order.id) || bombTimers.has(order.id);
                       return (
                         <div
                           key={order.id}
@@ -962,8 +963,8 @@ export default function CompletedPage() {
                               {canToggleDeleted ? (
                                 <button
                                   onClick={() => handleToggleDeleted(order.id)}
-                                  disabled={togglingIds.has(order.id)}
-                                  className={`p-1.5 rounded cursor-pointer transition-all shrink-0 disabled:opacity-50 ${
+                                  disabled={rowLocked}
+                                  className={`p-1.5 rounded cursor-pointer transition-all shrink-0 disabled:opacity-50 disabled:cursor-not-allowed ${
                                     order.deleted
                                       ? "bg-emerald-900/40 text-emerald-400"
                                       : "bg-red-900/30 text-red-400"
@@ -987,21 +988,22 @@ export default function CompletedPage() {
                               )}
                               <div className="min-w-0 flex-1">
                                 <div className="flex items-center gap-2 flex-wrap">
-                                  <div className="text-sm text-neutral-100 font-medium truncate">
+                                  <button
+                                    type="button"
+                                    onClick={() => copyToClipboard(order.card.card_code, copyKey)}
+                                    title={copiedId === copyKey ? "Copied!" : "Click to copy card code"}
+                                    className={`truncate text-sm font-medium cursor-pointer text-left transition-colors ${
+                                      copiedId === copyKey
+                                        ? "text-emerald-400"
+                                        : "text-neutral-100 hover:text-white"
+                                    }`}
+                                  >
                                     {order.card.card_code}
-                                  </div>
-                                  <CopyButton
-                                    isCopied={copiedId === copyKey}
-                                    onCopy={() =>
-                                      copyToClipboard(
-                                        order.card.card_code,
-                                        copyKey,
-                                      )
-                                    }
-                                  />
+                                  </button>
                                   <BombButton
                                     timer={bombTimers.get(order.id)}
                                     isCopied={copiedId === copyKey}
+                                    disabled={rowLocked}
                                     onArm={() =>
                                       startBombTimer(
                                         order.id,
@@ -1021,7 +1023,7 @@ export default function CompletedPage() {
                             {order.status === "COMPLETED" && (
                               <button
                                 onClick={() => handleUndo(order.id)}
-                                disabled={undoLoading}
+                                disabled={undoLoading || rowLocked}
                                 className="rounded-lg border border-neutral-800 px-3 py-1 text-xs text-neutral-400 transition hover:bg-neutral-800 hover:text-neutral-200 shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                               >
                                 Undo
