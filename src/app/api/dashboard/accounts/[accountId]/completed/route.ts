@@ -133,7 +133,9 @@ export async function GET(
     const pages = Math.max(1, Math.ceil(total / limit));
 
     const page = Math.min(requestedPage, pages);
-    const offset = (page - 1) * limit;
+
+    const safeLimit = Math.max(1, Math.trunc(limit) || 1);
+    const safeOffset = Math.max(0, Math.trunc((page - 1) * limit) || 0);
 
     const [rows] = await pool.execute<OrderRow[]>(
       `SELECT 
@@ -152,8 +154,8 @@ export async function GET(
        JOIN cards c ON o.card_id = c.id
        WHERE ${whereClause}
        ORDER BY COALESCE(o.completed_at, o.created_at) DESC
-       LIMIT ? OFFSET ?`,
-      [...queryParams, limit, offset],
+       LIMIT ${safeLimit} OFFSET ${safeOffset}`,
+      queryParams,
     );
 
     const formattedOrders = rows.map((row) => ({
