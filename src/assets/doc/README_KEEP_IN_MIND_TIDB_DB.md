@@ -1,341 +1,458 @@
-# README — Keep in mind: TiDB
+# TiDB — Keep in Mind (General Instructions)
 
-> Why this file exists: this project was written against MySQL on Aiven and later moved to
-> TiDB (TiDB Cloud). TiDB speaks the MySQL protocol and is highly compatible, but it is a
-> **distributed** database with a few deliberate behavioural differences. One of them already
-> broke production (`/completed` page → `ER_WRONG_ARGUMENTS`, "Incorrect arguments to LIMIT").
-> This document collects every TiDB difference that matters for **this** codebase so the next
-> person does not have to rediscover them.
+> **Portable, project-agnostic rulebook for any codebase that talks to TiDB.**
+> Nothing in this file belongs to one application: copy it into `src/assets/doc/` (or `docs/`)
+> of the next project and point your AI assistant or a new teammate at it *before* they write SQL.
 >
-> Sources: PingCAP docs (MySQL Compatibility, TiDB Limitations, Transaction Overview, FOREIGN KEY,
-> Character Set and Collation, Error Codes, TiDB Cloud serverless limitations / limited SQL
-> features) plus behaviour observed in this repo. Where something is version-dependent it is
-> marked as such — always verify on the actual cluster before assuming.
+> Repository-specific notes live in the companion file
+> [`README_PROJECT_SPECIFIC_DB_INSTRUCTIONS.md`](./README_PROJECT_SPECIFIC_DB_INSTRUCTIONS.md).
+> Read this file first, then that one.
 
 ---
 
-## 1. TL;DR rules
+## 0. How to use this file
+
+**Humans:** read §3 (TL;DR) and §4 (verify the cluster). Skim the rest now, come back when you hit
+something odd — every section is written to be read on its own.
+
+**AI assistants:** treat §3 as hard rules and §4–§15 as the justification behind them. Before you
+answer, ask whether the task touches any of:
+
+1. parameter binding / `LIMIT` / `OFFSET` (§5)
+2. collation, case sensitivity, unique keys, `LIKE` (§6)
+3. column types, sizes, defaults (§7)
+4. `FOREIGN KEY` / `ON DELETE CASCADE` (§8)
+5. transactions, locking, batch writes (§9)
+6. stored procedures, triggers, `FULLTEXT`, `SPATIAL`, `CHECK` (§10)
+7. DDL / migrations / index bootstrap (§11)
+8. pagination, `COUNT(*)`, sorting by expression, `EXPLAIN` (§12)
+9. pool config, TLS, connection drops, cloud quotas (§13)
+10. error handling and retries (§14)
+
+If yes, apply the rule and say which one you applied. When a behaviour is **version-dependent**, do
+not guess — ask for the output of the checks in §4 and say what would change the answer.
+
+**Rules for editing this file:** keep it generic. No table names, no file paths, no incident
+stories from a specific product — those belong in the project-specific companion file. If a fact is
+true only for one deployment (a plan tier, a region, a version), mark it as such.
+
+---
+
+## 1. Mental model: what you are actually talking to
+
+MySQL on a single box: one process, one storage engine, local transaction, cheap commits, collation
+picked once by the server, cascades enforced, `LIMIT` coerced silently.
+
+TiDB: a stateless **SQL layer** + **PD** (placement driver: metadata, TSO clock) + **TiKV** (data
+sharded into regions, replicated by Raft). Consequences:
+
+| Because of… | You get… |
+|---|---|
+| Distributed 2PC commit | every autocommit statement is its own transaction — loops are expensive |
+| TSO timestamps | global ordering, but commit latency above single-node MySQL |
+| Regions + coprocessor | scans fan out; large `OFFSET`, `COUNT(*)`, `%like%` cost real work |
+| Online DDL | `ALTER` does not block writes, but it is a real distributed job |
+| MySQL compatibility layer | most SQL works; a few things are parsed-but-ignored or absent |
+
+TiDB ships its **own defaults**, chosen for a distributed system: binary collation, integer-typed
+`LIMIT` arguments, no procedures/triggers, `explicit_defaults_for_timestamp = ON`. A MySQL
+application moved to TiDB usually breaks on one of four things: **wire types in parameters**,
+**collation**, **cascade assumptions**, or **long/oversized transactions**.
+
+---
+
+## 2. Compatibility in one paragraph
+
+TiDB implements the MySQL wire protocol and most of the SQL surface, so existing MySQL drivers,
+ORMs and migration tools connect unchanged. It is *not* MySQL: the storage engine is TiKV, the
+optimizer is a different cost model, some syntax is accepted but has no effect (index hints,
+`ALGORITHM=INSTANT`, descending indexes), and some features are simply not implemented. Treat
+"compatible" as "will connect and mostly work", never as "identical semantics".
+
+---
+
+## 3. TL;DR rules
 
 | # | Rule |
 |---|------|
-| 1 | **Never bind `LIMIT` / `OFFSET` as `?`.** Inline validated integers. `mysql2` sends JS numbers as `DOUBLE` and TiDB rejects that (error 1210). |
-| 2 | **Default collation is `utf8mb4_bin` (case-sensitive)**, not MySQL 8's `utf8mb4_0900_ai_ci`. String comparison, `LIKE` and UNIQUE keys behave differently. |
-| 3 | **Foreign keys / `ON DELETE CASCADE` are version- and variable-dependent.** Check `SELECT @@foreign_key_checks`; do not rely on cascades for safety. |
-| 4 | **Every write is a distributed transaction.** Autocommit-per-row loops (e.g. bulk import) are much slower here than on MySQL. Batch them. |
-| 5 | **Assume transient failures can happen** (PD/TiKV timeout, region unavailable, write conflict, schema version). Retry idempotent work with backoff. |
-| 6 | **Do not match error message text** — match `errno` / `sqlState`. Many TiDB errors surface as generic `1105 (HY000)`. |
-| 7 | **No stored procedures, triggers, events, `FULLTEXT`, `SPATIAL`.** Not supported (Starter/Essential has limited FTS in some regions only). |
-| 8 | **`EXPLAIN` output and query plans differ.** Do not port MySQL tuning advice (`optimizer_switch`, index hints, descending indexes) blindly. |
-| 9 | **`COUNT(*)` and large `OFFSET` are full scans + discard.** Pagination cost grows with page number. |
-| 10 | **Cloud connections are killed after ~30 min** (AWS public endpoint idle timeout is 340 s). Pool must tolerate reconnects. |
+| 1 | **Never bind `LIMIT` / `OFFSET` as `?`.** Validate and inline them as integers. Node's `mysql2` sends JS numbers as `DOUBLE`, which TiDB rejects with `1210 Incorrect arguments to LIMIT`. |
+| 2 | **Know your collation.** TiDB's server default is `utf8mb4_bin` — case-**sensitive** — unlike MySQL 8's `utf8mb4_0900_ai_ci`. `=`, `LIKE`, `ORDER BY` and `UNIQUE` keys all change meaning. |
+| 3 | **Declare collation in DDL** for every column whose case behaviour matters. Do not inherit the server default silently. |
+| 4 | **Foreign keys and cascades are version- and variable-dependent.** Check `@@foreign_key_checks`; never make correctness depend on `ON DELETE CASCADE`. |
+| 5 | **Every write is a distributed transaction.** Batch writes; do not loop autocommit per row. |
+| 6 | **Keep transactions short and small**: row ≤ 6 MiB, transaction ≤ 100 MB, and on TiDB Cloud Starter/Essential ≤ 30 minutes. Never hold one across an external API call or user interaction. |
+| 7 | **Assume transient failures** (PD/TiKV timeout, busy region, write conflict, schema change). Retry idempotent work with backoff, outside the transaction. |
+| 8 | **Match `errno` / `sqlState`, never message text.** Many TiDB errors surface as generic `1105 (HY000)`. |
+| 9 | **No stored procedures, functions, triggers, events, UDFs, `FULLTEXT`, `SPATIAL`.** Plan around them from day one. |
+| 10 | **Do not port MySQL tuning advice.** `optimizer_switch` is read-only, index hints are advisory, descending indexes are not built. |
+| 11 | **`COUNT(*)` and deep `OFFSET` are scans.** Cache counts, cap pages, prefer keyset pagination. |
+| 12 | **Cloud connections get recycled** (~30 min lifetime, 340 s idle on some public endpoints). The pool must tolerate `PROTOCOL_CONNECTION_LOST` / `ECONNRESET`. |
+| 13 | **Use UTC everywhere.** `TIMESTAMP` magic is off (`explicit_defaults_for_timestamp = ON`) and the cluster timezone is usually UTC. |
+| 14 | **No `GET_LOCK` / `RELEASE_LOCK` / `SKIP LOCKED`.** Lock with a `SELECT … FOR UPDATE` row or an external store. |
+| 15 | **`CHECK` constraints are parsed, not enforced** by default. Validate in the application. |
+| 16 | **Pagination, counts, search and reports are the usual hot spots.** Design them for a distributed scan from the start. |
 
 ---
 
-## 2. The failure we already hit: `LIMIT ? OFFSET ?`
+## 4. Verify the cluster before you trust anything
 
-### Symptom
+Run this on a new database, after every TiDB upgrade, and whenever an assumption starts failing.
+Keep the output next to your `.env` — half the surprises below are answered by these lines.
+
+```sql
+-- identity and defaults
+SELECT VERSION(), @@version_comment;
+SELECT @@collation_server, @@collation_database, @@character_set_server;
+SELECT @@sql_mode, @@time_zone, @@system_time_zone, @@autocommit;
+SELECT @@tidb_txn_mode, @@foreign_key_checks, @@tidb_enable_check_constraint;
+
+-- what the optimizer sees (index inventory)
+SELECT table_name, index_name, GROUP_CONCAT(column_name ORDER BY seq_in_index) AS cols
+FROM information_schema.statistics
+WHERE table_schema = DATABASE()
+GROUP BY table_name, index_name
+ORDER BY table_name, index_name;
+
+-- does this build support the function you plan to use?
+SHOW BUILTINS LIKE 'GET_LOCK';
+
+-- timezone sanity: stored values vs. what the server thinks now is
+SELECT NOW(), UTC_TIMESTAMP(), @@time_zone;
+```
+
+Record: TiDB version, plan tier (Starter / Essential / Dedicated / self-hosted), region, and the
+output above. Every "it depends" in this document resolves against those four facts.
+
+---
+
+## 5. Parameters and wire types — the #1 gotcha
+
+### 5.1 `LIMIT ?` / `OFFSET ?`
+
+Symptom:
 
 ```
 code: 'ER_WRONG_ARGUMENTS', errno: 1210, sqlState: 'HY000'
 sqlMessage: 'Incorrect arguments to LIMIT'
-sql: '... ORDER BY COALESCE(o.completed_at, o.created_at) DESC LIMIT ? OFFSET ?'
 ```
 
-Only after Aiven (MySQL) → TiDB. The arguments were valid numbers, so the query text looked fine.
+Cause: `mysql2`'s `execute()` (server-side prepared statements) encodes **every JavaScript
+`number` as `MYSQL_TYPE_DOUBLE`**. MySQL coerces that into `LIMIT`; TiDB requires an **integer**
+datum and raises 1210. The query text looks perfectly fine — the *wire type* is wrong.
 
-### Root cause
-
-- `mysql2`'s `execute()` (server-side prepared statements) encodes **every JavaScript `number`
-  as `MYSQL_TYPE_DOUBLE`** — see `node_modules/mysql2/lib/packets/encode_parameter.js`.
-- MySQL silently coerces a `DOUBLE` bind into `LIMIT`. TiDB requires the `LIMIT`/`OFFSET`
-  argument to be an **integer** datum, so it raises `1210 Incorrect arguments to LIMIT`.
-- Nothing was wrong with `page`, `limit` or `offset`; the *wire type* of the parameter was rejected.
-
-### Fix used in this repo (the convention to keep)
-
-Compute validated integers and interpolate them. This is also the pattern already used in
-`src/app/api/admin/audit-logs/route.ts`.
+Fix: validate and inline.
 
 ```ts
 // Bad on TiDB — binds DOUBLE:
-`... LIMIT ? OFFSET ?`, [...queryParams, limit, offset]
+`... ORDER BY created_at DESC LIMIT ? OFFSET ?`, [...params, limit, offset]
 
 // Good — literal, validated integers:
-const safeLimit = Math.max(1, Math.trunc(limit) || 1);
-const safeOffset = Math.max(0, Math.trunc((page - 1) * limit) || 0);
-`... LIMIT ${safeLimit} OFFSET ${safeOffset}`, queryParams
+const safeLimit = Math.max(1, Math.trunc(Number(limit)) || 1);
+const safeOffset = Math.max(0, Math.trunc((page - 1) * safeLimit) || 0);
+`... ORDER BY created_at DESC LIMIT ${safeLimit} OFFSET ${safeOffset}`, params
 ```
 
-Fixed in (all four had the same latent bug):
+Interpolation is only safe because the value is **derived from `parseInt` + clamping** — a number
+by construction, where every `NaN` / negative / zero collapses to `1` / `0`. Never interpolate a raw
+request value this way.
 
-- `src/app/api/dashboard/accounts/[accountId]/completed/route.ts`  ← the page that failed
-- `src/app/api/dashboard/accounts/[accountId]/activity/route.ts`
-- `src/app/api/dashboard/accounts/[accountId]/buyers/route.ts`
-- `src/app/api/dashboard/accounts/[accountId]/cards/route.ts`
+Notes:
 
-Why interpolation is safe here: the values are derived from `parseInt` plus clamping, never from
-user text, and every `NaN` / negative / zero case collapses to `1` / `0`. **Never** interpolate a
-raw `searchParams` value this way.
-
-### If you ever want placeholders back
-
-`mysql2` >= 3.24 exposes typed parameters that send an integer wire type instead of `DOUBLE`:
+- `query()` (text protocol) is **not** affected — the client-side escaper writes numbers as literals.
+  The bug only appears with `execute()` + `?` in `LIMIT`/`OFFSET`.
+- Newer `mysql2` (≥ 3.24) accepts typed parameters that send an integer wire type instead of
+  `DOUBLE`. Try that before abandoning placeholders:
 
 ```ts
-import { TypedParameter } from "mysql2";
-// ... LIMIT ? OFFSET ?
-[...queryParams, TypedParameter.BIGINT.unsigned(safeLimit)]
+import { TypedParameter } from 'mysql2';
+`... LIMIT ? OFFSET ?`, [...params, TypedParameter.BIGINT.unsigned(safeLimit)]
 ```
 
-That is the lever to try if the inlined-literal style is ever a problem — do not "fix" a LIMIT
-failure by casting inside SQL (`LIMIT CAST(? AS UNSIGNED)`) or by using `query()` instead of
-`execute()` just for this.
+- Do **not** "fix" this with `LIMIT CAST(? AS UNSIGNED)` or by switching the whole query to
+  `query()`. Both hide the real problem and change the behaviour of the rest of the statement.
+- Any pagination query copied from another project must be re-checked.
 
-### Also check
-
-`query()` (text protocol) is **not** affected: the escaper inlines numbers as literals. The bug
-only appears with `execute()` + `?` in `LIMIT`/`OFFSET`. Anywhere you copy pagination SQL from
-another project, re-check this.
-
----
-
-## 3. `mysql2` + TiDB parameter rules
+### 5.2 Other parameter rules
 
 | Topic | Behaviour |
 |-------|-----------|
-| `execute()` numbers | Sent as `DOUBLE`. Fine for `WHERE`/`SET`, **fatal for `LIMIT`**. |
-| `undefined` parameter | `mysql2` throws `TypeError: Bind parameters must not contain undefined` before touching the DB. |
-| `multipleStatements: true` | Required by our migration runner; works on TiDB but only for `query()` — never for `execute()`. |
-| `Date` objects | `mysql2` formats using the client's `timezone` option (default `local`). TiDB Cloud runs in UTC. Prefer passing UTC strings for comparisons, as `cleanupOldCompletedOrders()` already does. |
-| Prepared statements | Session-scoped; with `connectionLimit: 10` this is fine. TiDB also supports server-side prepared statements — keep using `execute()` for `WHERE` params. |
-| Multi-result sets | `query()` with `multipleStatements` returns nested arrays; migrations rely on this. |
+| `undefined` parameter | `mysql2` throws `TypeError: Bind parameters must not contain undefined` before reaching the server. Coalesce (`?? null`) or drop the clause. |
+| `NULL` inside `IN (?)` | Expand arrays explicitly; a single `NULL` bind is not `IS NULL`. |
+| `Date` objects | Formatted using the client's `timezone` option (default `local`). The cluster is usually UTC — pass ISO-8601 UTC strings for comparisons and convert only at the edges. |
+| Booleans | Arrive as `1`/`0`. `TINYINT(1)` is not a boolean type. |
+| Big integers | `BIGINT` above 2^53 loses precision as a JS `number`; use `supportBigNumbers` + `bigNumberStrings`, or store ULID/UUID strings. |
+| `multipleStatements` | Works, but only through `query()`, never `execute()`. Never enable it on a pool that serves user input (it is an SQL-injection amplifier). |
+| Prepared statements | Session-scoped; fine with a bounded pool. Keep `execute()` for `WHERE`/`SET` parameters. |
+
+### 5.3 Other drivers (same class of bug)
+
+The problem is "driver sends a non-integer type where the server wants an integer", which is not
+unique to Node:
+
+- **Go `database/sql` + `go-sql-driver/mysql`**: pass `int`, not `float64`, into `LIMIT ?`.
+- **Java JDBC**: use `setInt` / `setLong`, not `setBigDecimal` / `setDouble`.
+- **Python `pymysql` / `mysqlclient`**: `%s` with a Python `int` is fine; `Decimal`/`float` is not.
+- **Any ORM that builds pagination itself**: verify its generated SQL on TiDB. Many ORMs bind
+  pagination and will hit 1210 as soon as you page past the first page.
 
 ---
 
-## 4. Collation and case sensitivity — the silent behaviour change
+## 6. Collation and case sensitivity — the silent behaviour change
 
-| | MySQL 8 (Aiven) | TiDB |
+| | MySQL 8 (typical) | TiDB (default) |
 |---|---|---|
-| Default charset | `utf8mb4` | `utf8mb4` (same) |
-| Default collation | `utf8mb4_0900_ai_ci` | **`utf8mb4_bin`** |
+| Default charset | `utf8mb4` | `utf8mb4` |
+| Default collation | `utf8mb4_0900_ai_ci` (case-insensitive) | **`utf8mb4_bin`** (case-sensitive) |
 | `'ABC' = 'abc'` | true | **false** |
 | `LIKE '%abc%'` | case-insensitive | **case-sensitive** |
-| `lower_case_table_names` | 0 (Linux) / 1 (Windows) | **only `2`**, table names case-insensitive on lookup |
+| `ORDER BY` on text | language-aware | **binary order** |
+| `UNIQUE` on text | `Card` and `card` collide | **two distinct rows** |
+| `lower_case_table_names` | 0/1 depending on OS | **only `2`**; table names are case-insensitive on lookup |
 
-What this means for this repo:
+What actually breaks:
 
-- Tables here do **not** declare a collation, so they inherited the server default. On Aiven that
-  was `utf8mb4_0900_ai_ci` / `utf8mb4_general_ci`; on TiDB it is `utf8mb4_bin`.
-- UNIQUE keys therefore changed meaning: `uq_card_code_account`, `uq_buyer_discord_account`,
-  `uq_accounts_user_name`. On MySQL, `Card` and `card` collided; on TiDB they are two distinct
-  rows. Data that previously could not exist can now be inserted — and existing rows may need a
-  case-insensitive de-duplication audit.
-- `LIKE` filters (`buyers.discord_id`, `cards.card_code`, `audit_logs`) are now case-sensitive.
-  The routes compensate by passing both `%search%` and `%search.toUpperCase()%`; that only works
-  because card codes are uppercase. A lower/mixed-case value will not match.
-- `ORDER BY` on text follows binary order now (relevant if any UI sorts strings).
+1. **Unique keys silently loosen.** A key that used to prevent `card`/`Card` duplicates now allows
+   both. Existing data may already contain case-variant duplicates that no constraint will catch.
+2. **Search stops matching.** `LIKE '%term%'` against mixed-case data returns fewer rows. A common
+   patch is to search both `%term%` and `%TERM%` (or `UPPER(col) LIKE ?`) — that only works while
+   the data is stored in one canonical case.
+3. **Sorting changes.** UI lists ordered by text reorder themselves.
+4. **Join / `GROUP BY` keys stop merging** rows that differ only in case.
 
-Recommendations:
+Pick **one** strategy and write it down:
 
-1. Decide the intended semantics and make it explicit in the schema, e.g.
-   `card_code VARCHAR(255) NOT NULL COLLATE utf8mb4_general_ci` (or `utf8mb4_0900_ai_ci`, which
-   TiDB accepts, but verify your version behaves identically before depending on it).
-2. Or normalise in the app: store a canonical `card_code_normalized` / `discord_id` column and
-   compare on that. Do not mix the two approaches.
-3. After the switch, run a duplicate check against the unique keys, e.g.
-   `SELECT LOWER(card_code), account_id, COUNT(*) FROM cards GROUP BY 1,2 HAVING COUNT(*) > 1;`
+- **Schema-level:** declare the collation you mean on the column, e.g.
+  `code VARCHAR(255) NOT NULL COLLATE utf8mb4_general_ci`. `general_ci` is the safest
+  case-insensitive choice on TiDB; `utf8mb4_0900_ai_ci` works on recent versions but verify on the
+  target build before depending on it.
+- **Application-level:** store a canonical form (`code_normalized`, `email_lower`) and compare on
+  that, with the unique index on the normalized column.
 
----
+Do **not** mix both, and do not rely on a session-level `SET NAMES` / `collation_connection` for
+correctness — it does not change how the index was built.
 
-## 5. Foreign keys and `ON DELETE CASCADE`
-
-- TiDB supports `FOREIGN KEY` only from **v6.6.0** and it became **GA in v8.5.0**.
-- Enforcement is controlled by `foreign_key_checks`. **Older releases default it OFF**; current
-  docs describe the default as ON. It is version-dependent — always check:
+After any MySQL → TiDB move, audit case-variant duplicates against every unique key:
 
 ```sql
-SELECT @@foreign_key_checks, @@version;
+SELECT LOWER(code), owner_id, COUNT(*) FROM items GROUP BY 1, 2 HAVING COUNT(*) > 1;
 ```
 
-- If it is `OFF`, `ON DELETE CASCADE` / `RESTRICT` are **parsed but not enforced**: deleting an
-  account leaves orphaned `buyers`, `cards`, `orders`, `audit_logs` rows behind — silently.
-- Even when ON, TiDB's FK implementation has restrictions: no FK on partitioned tables, on
-  `TEXT`/`BLOB` columns, or on virtual generated columns, and the child/parent columns must have
-  matching types, charsets and collations plus an index on the parent side.
-
-This repo defines cascades in `src/lib/Database/Dump/LATEST_SCHEMA.sql` (`fk_accounts_user`,
-`fk_buyers_account`, `fk_cards_account`, `fk_orders_account`, `fk_orders_buyer`, `fk_orders_card`,
-`fk_audit_user`, `fk_audit_account`). Rule of thumb: **do not make application correctness depend
-on them.** If a delete path must clean children, delete children explicitly inside the same
-transaction.
-
 ---
 
-## 6. Transactions and locking
-
-- Pessimistic transactions have been the default since TiDB **3.0.8** — good news, because the
-  repo relies on `SELECT ... FOR UPDATE` for queue/edit integrity
-  (`buyers/[buyerId]/route.ts`, `orders/[orderId]/undo/route.ts`).
-- Still verify per cluster: `SELECT @@tidb_txn_mode;` → expect `pessimistic`.
-- Transaction size limits: **row ≤ 6 MiB** (`txn-entry-size-limit`) and **transaction ≤ 100 MB**
-  (`txn-total-size-limit`). Batch big inserts.
-- Optimistic mode (if ever enabled) additionally caps statements per transaction (5000 when auto
-  retry is on) — another reason to prefer pessimistic.
-- TiDB Cloud Starter/Essential: **a transaction cannot last longer than 30 minutes**. Never hold a
-  transaction across an external API call or user interaction.
-- No advisory locks: MySQL's `GET_LOCK` / `RELEASE_LOCK` are not implemented. Check any function
-  with `SHOW BUILTINS`. Use a DB row (`SELECT ... FOR UPDATE`) or Redis if you need a lock.
-- `SELECT ... SKIP LOCKED` is **not supported**. `FOR UPDATE NOWAIT` support is version-dependent.
-- Cross-region/large scans inside a transaction risk `9006 GC life time is shorter than
-  transaction duration`.
-
-### Autocommit-per-row is expensive
-
-Each autocommit statement is its own distributed transaction (2PC). The bulk-import route
-(`orders/bulk-import/route.ts`) inserts/updates row-by-row with `pool.execute` and no transaction:
-that is N round trips + N commits to TiKV. It works, but on TiDB it is dramatically slower than on
-Aiven. If it becomes a problem: chunk the input (e.g. 200–500 rows), open one transaction per
-chunk, use multi-row `INSERT`, and respect the 100 MB / 6 MiB limits.
-
----
-
-## 7. Unsupported MySQL features — never rely on these
-
-From PingCAP's compatibility matrix:
-
-- Stored procedures and functions, triggers, events, user-defined functions
-- `FULLTEXT` indexes (Starter/Essential supports them only in some AWS regions; self-managed and
-  Dedicated parse but cannot use them)
-- `SPATIAL` / GIS functions, data types and indexes
-- Character sets other than `ascii`, `latin1`, `binary`, `utf8`, `utf8mb4`, `gbk`, `gb18030`
-- Optimizer trace, XML functions, X-Protocol, column-level privileges, `XA` syntax
-- `CREATE TABLE ... AS SELECT`
-- `CHECK TABLE`, `CHECKSUM TABLE`, `REPAIR TABLE`, `OPTIMIZE TABLE`, `HANDLER`
-- `CREATE TABLESPACE`, `SELECT ... INTO @variable`, `SELECT ... INTO OUTFILE` (Cloud)
-- **Descending indexes** (`CREATE INDEX ... (col DESC)`): parsed, but no descending index is
-  built. `ORDER BY col DESC` still works (reverse scan).
-- `SKIP LOCKED`, lateral derived tables, `JOIN ... ON subquery`
-- InnoDB-only knobs: `optimizer_switch` is read-only and has no effect; index hints are parsed
-  but do not promise MySQL plans; `ENGINE=InnoDB` metadata is cosmetic.
-
-`CHECK` constraints: the syntax is supported, but enforcement is **off by default** (enable with
-`SET SESSION tidb_enable_check_constraint = ON`, v7.2.0+). Do not use `CHECK` for correctness —
-validate in the application.
-
----
-
-## 8. DDL and this repo's migration/index bootstrap
-
-- All supported DDL is **online** in TiDB. `CREATE INDEX` does not block reads/writes, but it is a
-  real distributed job: on TiDB Cloud it consumes Request Units and can take a while on big tables.
-- `ALGORITHM={INSTANT,INPLACE,COPY}` and `LOCK=...` are only assertions — they do not change the
-  algorithm.
-- You cannot change the same column/index twice in one `ALTER TABLE` (MySQL allows some of these;
-  TiDB errors with `Unsupported operate same column/index`).
-- Some type changes are rejected (`Unsupported modify column: type ...`). Recreate + copy instead.
-- Cannot add/remove/`AUTO_INCREMENT`-toggle freely: `AUTO_INCREMENT` cannot be added to an
-  existing column, and once removed it cannot be restored.
-- Dumped MySQL DDL often carries `ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci`
-  and `DEFINER=...` — strip `DEFINER`, and verify the collation actually exists on your cluster.
-- Migration runner (`src/lib/Database/migration.runner.db.ts`) splits scripts client-side, honours
-  `DELIMITER`, and executes statement-by-statement with `query()`. DDL implies an implicit commit,
-  so a failing migration leaves partial state — same as MySQL, but on TiDB the DDL you already ran
-  is already public. Keep migrations idempotent (`IF NOT EXISTS`, guarded `ALTER`).
-- `setupIndexes()` in `create.index.db.ts`: in **development** it drops and recreates every index on
-  every boot. Against a TiDB Cloud instance that is a pile of online DDL + RUs — set
-  `manualSkipIndexing = true` when pointing a dev server at the cloud cluster.
-- `logUnusedIndexes()` joins `performance_schema.table_io_waits_summary_by_index_usage`. In TiDB
-  **most `performance_schema` tables return empty results**, so the "unused index" report is
-  meaningless here (it is wrapped in try/catch, so it just logs nothing). Do not act on it.
-- `CREATE DATABASE` / `SHOW DATABASES LIKE ?` (used by `ensureDatabaseExists()`) work, but on TiDB
-  Cloud the user usually has **no `SUPER`**: `SET GLOBAL ...` is refused, only session scope works.
-
----
-
-## 9. Types, limits, defaults
+## 7. Types, limits and defaults
 
 | Item | TiDB limit / default |
 |------|----------------------|
-| `VARCHAR` | max 16383 characters |
-| `CHAR` | max 255 characters |
-| `TEXT` / `BLOB` | max 65535 bytes each |
-| `VARBINARY` | max 65535 bytes |
+| `VARCHAR` | 16383 characters max |
+| `CHAR` | 255 characters max |
+| `TEXT` / `BLOB` | 65535 bytes each (use `MEDIUMTEXT`/`LONGTEXT` beyond that) |
+| `VARBINARY` | 65535 bytes |
 | Single row | 6 MiB (`txn-entry-size-limit`, tunable) |
-| Index | ≤ 3072 bytes, ≤ 16 columns |
+| Single transaction | 100 MB (`txn-total-size-limit`) |
+| Index | ≤ 3072 bytes, ≤ 16 columns (a `utf8mb4` index therefore tops out near 768 characters) |
 | Columns per table | 1017 (default) |
 | Indexes per table | 64 (default) |
 | Partitions | 8192 |
 | Identifiers | 64 characters |
-| `AUTO_INCREMENT` | unique + increasing per server, **not contiguous**; hotspot risk. `AUTO_RANDOM` for big tables. |
-| `explicit_defaults_for_timestamp` | always `ON`. Declare `DEFAULT` explicitly; the MySQL `TIMESTAMP` auto-NULL/auto-init magic is not available. |
-| `TIMESTAMP` range | 1970–2038 (use `DATETIME` for anything beyond) |
-| SQL mode | includes `ONLY_FULL_GROUP_BY`, `STRICT_TRANS_TABLES`, `NO_ZERO_DATE`, `NO_AUTO_CREATE_USER` — same strictness you had on MySQL 8 |
+| `AUTO_INCREMENT` | Unique and increasing **per server**, not contiguous; hotspot risk on large tables — prefer `AUTO_RANDOM` or client-side IDs (ULID/UUIDv7). |
+| `explicit_defaults_for_timestamp` | Always `ON`. Give every timestamp an explicit `DEFAULT`; MySQL's zero-date / auto-init magic is gone. |
+| `TIMESTAMP` range | 1970–2038. Use `DATETIME` for anything outside. |
+| `ENUM` | Supported; changing the value list is effectively add-only, and strict mode rejects unknown values. |
+| JSON | Supported, but it is a column type, not an indexable document store — generated columns + indexes for hot paths. |
+| Default `sql_mode` | Includes `ONLY_FULL_GROUP_BY`, `STRICT_TRANS_TABLES`, `NO_ZERO_DATE`. Truncation is an error, not a warning. |
 
-Notes for this schema: `id VARCHAR(40)` ULIDs and `ENUM` columns are fine. TiDB supports `ENUM`,
-but be careful when altering enum value lists (add-only) and remember strict mode rejects invalid
-values — the app already sends only the allowed values.
+Practical defaults that survive TiDB: ULID/UUID strings for primary keys of small tables,
+`AUTO_RANDOM` for high-volume append-only tables, `DATETIME(3)` stored in UTC, and `utf8mb4` with
+an explicit collation on every text column that is compared or uniquely indexed.
 
 ---
 
-## 10. Query planning and performance
+## 8. Foreign keys and `ON DELETE CASCADE`
 
-- `EXPLAIN` / `EXPLAIN FOR` output format, content and privileges differ from MySQL. Plans are
-  built by the TiDB cost model across regions; a missing index shows up as `TableFullScan` plus a
-  coprocessor task list.
-- `COUNT(*)` is a real scan (no InnoDB metadata shortcut). Every list endpoint here runs a count
-  query plus a page query. On big tables, cache counts (Redis is already used for buyers/cards)
-  or cap `pages`.
-- Large `OFFSET` is `LIMIT n OFFSET m` = scan and discard `m` rows. For deep pagination switch to
-  keyset pagination: `WHERE sort_at < ? ORDER BY sort_at DESC LIMIT 100`.
-- Ordering by an **expression** cannot use an index:
-  `ORDER BY COALESCE(o.completed_at, o.created_at) DESC` (the /completed query) forces a sort of
-  the whole filtered set. If it gets slow, add a stored generated column plus an index:
+- `FOREIGN KEY` support arrived in **v6.6.0** and became **GA in v8.5.0**. Older builds parse the
+  syntax and do nothing.
+- Enforcement follows `foreign_key_checks`, and its default has changed across releases.
+  **Always check:** `SELECT @@foreign_key_checks, VERSION();`
+- If it is `OFF`, `ON DELETE CASCADE` / `RESTRICT` are **parsed but not enforced**: deleting a
+  parent leaves orphaned children, silently.
+- Even when `ON`, TiDB restricts FKs: no FK on partitioned tables, on `TEXT`/`BLOB` columns, or on
+  virtual generated columns; parent and child columns must share type, charset and collation, plus
+  there must be an index on the parent side.
 
-```sql
-ALTER TABLE orders
-  ADD COLUMN completed_sort_at DATETIME
-  AS (COALESCE(completed_at, created_at)) STORED,
-  ADD INDEX idx_orders_account_sort (account_id, completed_sort_at DESC);
+**Rule of thumb:** never make application correctness depend on a cascade. If a delete must clean
+children, delete them explicitly inside the same transaction — that is the only version of the code
+that works on every TiDB build, on every other MySQL-compatible engine, and behind a feature flag.
+
+You may still *declare* the keys for documentation, tooling and (where supported) referential
+integrity. Just keep the application honest without them.
+
+---
+
+## 9. Transactions, locking and write volume
+
+- **Pessimistic transactions have been the default since 3.0.8** — `SELECT … FOR UPDATE` behaves as
+  you expect. Confirm: `SELECT @@tidb_txn_mode;` → `pessimistic`.
+- **Size limits:** row ≤ 6 MiB, transaction ≤ 100 MB. Batch large inserts/updates in chunks
+  (200–500 rows is a sane starting point) and use multi-row `INSERT`.
+- **Duration limits:** TiDB Cloud Starter/Essential caps a transaction at 30 minutes. Never span an
+  external API call, a payment provider, a file upload or a user interaction with an open transaction.
+- **Optimistic mode** (if you ever enable it) caps statements per transaction (5000 with auto
+  retry) and turns conflicts into commit-time failures.
+- **No advisory locks:** `GET_LOCK` / `RELEASE_LOCK` are not implemented. Use a lock row
+  (`SELECT … FOR UPDATE`), a `UNIQUE` insert as a mutex, or Redis.
+- **`SKIP LOCKED` is not supported.** `FOR UPDATE NOWAIT` support is version-dependent.
+- **GC pressure:** long-running reads can fail with `9006 GC life time is shorter than transaction
+  duration`. That is a signal to shorten the transaction, not to raise `gc_life_time`.
+- **Contention** shows up as `9007 write conflict` / `9004 resolve lock timeout` — retry the whole
+  transaction from the start.
+
+### Autocommit-per-row is the classic performance bug
+
+Each autocommit statement is its own distributed transaction (2PC + TSO + commit). A loop that
+writes N rows is N round trips and N commits — dramatically slower than on single-node MySQL.
+Correct shape:
+
+```ts
+for (const chunk of chunks(rows, 300)) {
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    await conn.query('INSERT INTO items (a, b) VALUES ?', [chunk.map((r) => [r.a, r.b])]);
+    await conn.commit();
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
 ```
 
-(the `DESC` part is ignored by TiDB, the index is still usable both ways)
+---
 
-- `LIKE '%term%'` can never use an index on either engine, but on TiDB it also scans across
-  regions — keep search endpoints paginated and cached.
-- `ANALYZE TABLE` **rebuilds** statistics and is much heavier than in MySQL. Never run it in a
-  request path or on a schedule inside the app.
+## 10. Unsupported MySQL features — never design around them
+
+Not implemented (or only partially, per plan tier and region):
+
+- Stored procedures and stored functions, triggers, events, user-defined functions
+- `FULLTEXT` indexes (some Starter/Essential regions only; Dedicated and self-managed parse but
+  cannot use them) — use an external search engine
+- `SPATIAL` / GIS functions, data types and indexes
+- Character sets other than `ascii`, `latin1`, `binary`, `utf8`, `utf8mb4`, `gbk`, `gb18030`
+- Optimizer trace, XML functions, X Protocol, column-level privileges, `XA` syntax
+- `CREATE TABLE … AS SELECT`
+- `CHECK TABLE`, `CHECKSUM TABLE`, `REPAIR TABLE`, `OPTIMIZE TABLE`, `HANDLER`
+- `CREATE TABLESPACE`, `SELECT … INTO @var`, `SELECT … INTO OUTFILE` (Cloud)
+- **Descending indexes** — parsed, but no descending index is built. `ORDER BY col DESC` still works
+  through a reverse scan, so the clause is harmless and useless.
+- `SKIP LOCKED`, lateral derived tables, `JOIN … ON (subquery)`
+- InnoDB-only knobs: `optimizer_switch` is read-only and inert; index hints are parsed but promise
+  nothing; `ENGINE=InnoDB` in DDL is cosmetic.
+
+Parsed but **not enforced** by default: `CHECK` constraints (enable with `SET SESSION
+tidb_enable_check_constraint = ON`, v7.2.0+) and FK cascades (§8). Validate in the application.
 
 ---
 
-## 11. Connections, TLS and TiDB Cloud quotas
+## 11. DDL, migrations and index bootstrap
 
-Current config in `src/lib/Database/connection.db.ts`: SSL `minVersion: TLSv1.2` in production,
-`connectionLimit: 10`, `waitForConnections: true`, `multipleStatements: true`.
-
-Keep in mind:
-
-- TiDB Cloud **requires TLS** (the pool already sets `ssl`). `rejectUnauthorized` stays default
-  (`true`) — the cluster gateway uses a public CA.
-- Starter/Essential: up to **400 concurrent connections** (5000 with a spending limit). Our 10 is
-  fine.
-- Connections may be terminated after ~30 minutes; the AWS public endpoint also has a **340 s idle
-  timeout** and keeps no TCP keep-alive. Mitigate with `enableKeepAlive: true`, a modest
-  `idleTimeout` / `maxIdle`, and code that tolerates `PROTOCOL_CONNECTION_LOST` / `ECONNRESET` —
-  `mysql2`'s pool retries by creating a new connection, but in-flight queries fail.
-- `waitForConnections` + `queueLimit: 0` means requests queue instead of erroring when saturated;
-  watch request latency before raising `connectionLimit`.
-- Starter/Essential has a monthly RU quota: once exhausted, **new connections are refused** until
-  the quota resets or is raised. That surfaces as a connection error, not a SQL error.
-- No VPC peering (public/private endpoint only), no backups/restores, no changefeeds, no DM, no
-  audit logging on Starter. Do not build features that need them.
+- Supported DDL is **online**: `CREATE INDEX` does not block reads or writes. It is still a
+  distributed job — slow on big tables, and on TiDB Cloud it burns Request Units.
+- `ALGORITHM=` / `LOCK=` are assertions only; they do not select an algorithm.
+- You cannot touch the same column or index twice in one `ALTER TABLE` — TiDB errors with
+  `Unsupported operate same column/index`. Split the statements.
+- Some type changes are rejected outright (`Unsupported modify column`). Recreate the table and
+  copy the data instead.
+- `AUTO_INCREMENT` cannot be added to an existing column, and once removed cannot be restored.
+- Dumps from MySQL usually carry `ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci`
+  and `DEFINER=…`. Strip `DEFINER`, and verify every collation name exists on the target.
+- **DDL implies an implicit commit.** A failing migration leaves partial state — so make migrations
+  idempotent (`CREATE TABLE IF NOT EXISTS`, guarded `ALTER`, existence checks before `CREATE INDEX`).
+- Index-bootstrap code that `DROP`s and re-`CREATE`s on every boot is a pile of online DDL and, on
+  Cloud, Request Units. Gate it behind an explicit flag whenever the target is a remote cluster.
+- `performance_schema` is **mostly empty on TiDB** — index-usage tooling built on it returns
+  nothing meaningful. TiDB v8.0+ instead exposes `INFORMATION_SCHEMA.TIDB_INDEX_USAGE` (per node)
+  and `CLUSTER_TIDB_INDEX_USAGE` (all nodes); both are in-memory, reset on restart and lag by up to
+  five minutes. Feature-detect the source and fall back to structural analysis (duplicate /
+  prefix-covered indexes) on older builds, instead of reporting every index as unused.
+- Cloud users typically lack `SUPER`: `SET GLOBAL …` is refused, session scope only. `CREATE
+  DATABASE` works; server-level administration does not.
 
 ---
 
-## 12. Errors, retries, logging
+## 12. Query planning and performance
+
+- `EXPLAIN` output, format and privileges differ from MySQL. Plans are cost-based across regions; a
+  missing index appears as `TableFullScan` plus a coprocessor task list. Read plans against your
+  release, not from blog posts.
+- **`COUNT(*)` is a real scan** — no InnoDB metadata shortcut. Every list endpoint that returns a
+  total runs a second full query. Cache counts, cap the maximum page, or switch to "load more" with
+  no total.
+- **Deep `OFFSET` is scan-and-discard.** `LIMIT 20 OFFSET 20000` reads at least 20 020 rows. For
+  deep pagination use keyset/cursor pagination:
+
+```sql
+WHERE sort_at < ? ORDER BY sort_at DESC LIMIT 100
+```
+
+- **Ordering by an expression cannot use an index.** `ORDER BY COALESCE(a, b) DESC` sorts the whole
+  filtered set. Fix it with a stored generated column plus an index:
+
+```sql
+ALTER TABLE items
+  ADD COLUMN sort_at DATETIME AS (COALESCE(finished_at, created_at)) STORED,
+  ADD INDEX idx_owner_sort (owner_id, sort_at DESC);
+-- the DESC is ignored by TiDB; the index is still usable in both directions
+```
+
+- **`LIKE '%term%'` never uses an index**, on any engine — and on TiDB it also scans across regions.
+  Keep search endpoints paginated, filtered and cached; for real search use an external index.
+- **`ANALYZE TABLE` rebuilds statistics** and is far heavier than in MySQL. Never run it in a request
+  path or on an application timer.
+- **Hot-row contention:** a counter row updated by every request becomes a bottleneck. Shard the
+  counter or aggregate asynchronously.
+- **Mind RU/quota cost** on TiDB Cloud: a query you "optimize" by scanning twice costs twice.
+
+---
+
+## 13. Connections, TLS, pooling, cloud quotas
+
+Baseline pool settings that behave well against TiDB Cloud:
+
+```ts
+mysql.createPool({
+  uri,
+  connectionLimit: 10,        // Starter/Essential allows up to 400 total connections
+  waitForConnections: true,
+  queueLimit: 0,              // queue, never error, when saturated
+  enableKeepAlive: true,
+  ssl: { minVersion: 'TLSv1.2' },
+  timezone: 'Z',              // treat and send everything as UTC
+});
+```
+
+- **TLS is mandatory on TiDB Cloud.** Keep `rejectUnauthorized` at its default (`true`); the gateway
+  presents a public CA certificate.
+- **Connections get terminated.** Cloud clusters recycle connections after roughly 30 minutes, and
+  some public endpoints close idle TCP after ~340 s with no keep-alive. Mitigate with keep-alive, a
+  modest `idleTimeout`/`maxIdle`, and code that treats `PROTOCOL_CONNECTION_LOST` / `ECONNRESET` as
+  "retryable, possibly before the query ran".
+- **`waitForConnections` + `queueLimit: 0`** makes requests queue rather than fail when saturated —
+  watch p99 latency before raising `connectionLimit`; more connections usually make it worse.
+- **Quota exhaustion on Starter/Essential** refuses *new connections* until the monthly RU budget
+  resets or is raised. It surfaces as a connection error, not a SQL error — do not debug it as SQL.
+- **No VPC peering** on the lower tiers (public or private endpoint only), and no managed backups,
+  changefeeds, DM or audit logging. Do not build features that require them.
+- **One pool per process, initialised once.** Serverless/edge runtimes multiply pools: limits are per
+  instance, and every cold start pays the TLS handshake.
+
+---
+
+## 14. Errors, retries and logging
 
 | Code | Meaning | Retry? |
 |------|---------|--------|
-| 1210 | `Incorrect arguments to LIMIT` — non-integer bind (see §2) | no, fix the SQL |
+| 1210 | Incorrect arguments to `LIMIT` — non-integer bind (§5) | no, fix the SQL |
 | 9001 | PD server timeout | yes, with backoff |
 | 9002 | TiKV server timeout | yes |
 | 9003 | TiKV server is busy | yes |
@@ -343,107 +460,114 @@ Keep in mind:
 | 9005 | Region unavailable | yes |
 | 9006 | GC lifetime shorter than transaction | no, shorten the transaction |
 | 9007 | Write conflict | yes — retry the **whole** transaction |
-| 8022 | Transaction commit failed and rolled back | yes, safe to retry the transaction |
+| 8022 | Commit failed, transaction rolled back | yes, safe to retry |
 | 8027 | Schema version outdated (DDL in flight) | yes, retry the statement |
 | 8028 | Schema changed during the transaction | yes, restart the transaction |
 | 1213 | Deadlock | yes, retry the transaction |
 | 1062 | Duplicate entry | no — handle as a business case |
-| 1105 | Generic `HY000` "unknown error" — TiDB hides many internals here | depends; check the message |
+| 1451 / 1452 | FK constraint (only when enforcement is on) | no |
+| 1105 | Generic `HY000` "unknown error" — TiDB hides many internals here | depends: read the message |
 
 Rules:
 
-1. Log `err.code`, `err.errno`, `err.sqlState` and `err.sql` — never only `err.message`. TiDB often
-   reports `ER_UNKNOWN_ERROR` / `1105` where MySQL had a specific code.
-2. Retries must be **outside** the transaction (start a fresh transaction) and only for
-   idempotent work — or guard them with a request id.
-3. Do not retry `1210`, `1062`, `1054`, `1146` — those are bugs in the query.
-4. Existing routes log via `console.error("<route> failed:", err)`. Keep that shape; it is what
-   makes the Aiven → TiDB differences visible in the log.
+1. **Log `err.code`, `err.errno`, `err.sqlState` and `err.sql`** — never only `err.message`. Without
+   the numeric code a TiDB `1105` is undebuggable.
+2. **Retries belong outside the transaction**: begin a fresh one. Retry only idempotent work, or
+   guard with an idempotency key.
+3. **Never retry** `1210`, `1054`, `1064`, `1146`, `1062` — those are bugs or business outcomes.
+4. Policy: exponential backoff with jitter, 3–5 attempts, a hard cap on total time. On a
+   connection-level error, distinguish "never sent" from "sent, outcome unknown".
+5. One log line per failure with route/operation context, so a migration between engines (or a
+   server upgrade) shows up in the logs instead of being swallowed.
 
 ---
 
-## 13. Moving/restoring data: MySQL → TiDB checklist
+## 15. Moving data: MySQL → TiDB checklist
 
-1. Dump with `--no-tablespaces --set-gtid-purged=OFF --no-create-db` (`mysqldump` 8.0 options);
-   the plain `mysql` client is fine for replay. `--skip-definer` only exists in `mysqlpump`, so strip
-   `DEFINER=` manually if the dump has it.
-2. Remove from the dump: `DEFINER=...`, `FULLTEXT`/`SPATIAL` indexes, stored procedures, triggers,
-   `CREATE TABLESPACE`, MySQL-only collations the target does not know.
-3. Restore schema first, then data. If FKs are enforced on the target, either load parents before
-   children or set `SET SESSION foreign_key_checks = 0;` for the session (GLOBAL is refused for
-   normal Cloud users).
-4. Re-verify the things collation decided for you: unique keys (`uq_accounts_user_name`,
-   `uq_card_code_account`, `uq_buyer_discord_account`, `uq_order_buyer_card`), case-variant rows,
-   and `LIKE` search behaviour.
-5. Verify auto-increment state, `PRIMARY KEY`s, and that every index in `Index/Indexing.ts` exists
-   (`SELECT index_name FROM information_schema.statistics WHERE table_schema = DATABASE() AND
-   table_name = ?`).
-6. Confirm session defaults on the new cluster: `@@sql_mode`, `@@time_zone`, `@@collation_server`,
-   `@@foreign_key_checks`, `@@tidb_txn_mode`, `@@version`.
-7. Sanity-check date logic after the move: `SELECT NOW(), @@time_zone;` — the 6-month cleanup
-   (`cleanupOldCompletedOrders`) compares `completed_at < <UTC string>`, which is only correct if
-   the server timezone is UTC.
-8. Re-run the app's hot pages (`/completed`, `/cards`, `/buyers`, activity) and watch for 1210,
-   9007 and 8027 in the logs.
+1. **Dump** with `mysqldump --no-tablespaces --set-gtid-purged=OFF --no-create-db` (8.0 options).
+   `--skip-definer` exists only in `mysqlpump`, so strip `DEFINER=` manually.
+2. **Scrub the dump**: remove `DEFINER=…`, `FULLTEXT`/`SPATIAL` indexes, stored procedures,
+   triggers, `CREATE TABLESPACE`, and any collation the target does not know.
+3. **Schema first, then data.** If FKs are enforced, load parents before children, or
+   `SET SESSION foreign_key_checks = 0;` (GLOBAL is refused for normal Cloud users).
+4. **Re-verify everything collation used to decide for you**: unique keys, case-variant duplicates,
+   `LIKE` search, text sorting.
+5. **Verify structure**: primary keys, `AUTO_INCREMENT` state, and that every index your bootstrap
+   code guarantees actually exists.
+6. **Confirm session defaults** on the new cluster: `@@sql_mode`, `@@time_zone`,
+   `@@collation_server`, `@@foreign_key_checks`, `@@tidb_txn_mode`, `VERSION()`.
+7. **Sanity-check time logic**: `SELECT NOW(), UTC_TIMESTAMP(), @@time_zone;` — every date comparison
+   is only correct if stored values and the server agree on UTC.
+8. **Re-run the hot paths** (paginated lists, search, dashboards) and watch the logs for 1210, 9007,
+   8027 and connection-reset noise.
+9. **Load-test the write paths**: bulk import and any per-row loop will be the slowest thing you own.
+10. **Keep the old cluster read-only for a week.** Rollback is cheaper than a re-import.
 
 ---
 
-## 14. Verification cheat sheet
+## 16. Debugging playbook
 
-```sql
--- cluster identity / defaults
-SELECT VERSION(), @@version_comment;
-SELECT @@collation_server, @@collation_database, @@sql_mode, @@time_zone;
-SELECT @@tidb_txn_mode, @@foreign_key_checks, @@autocommit;
-
--- does this cluster support FK enforcement?
-SHOW CREATE TABLE orders;
-
--- index inventory (what Indexing.ts is supposed to guarantee)
-SELECT table_name, index_name, GROUP_CONCAT(column_name ORDER BY seq_in_index) AS cols
-FROM information_schema.statistics
-WHERE table_schema = DATABASE()
-GROUP BY table_name, index_name
-ORDER BY table_name, index_name;
-
--- case-variant duplicates that MySQL used to block but TiDB does not
-SELECT LOWER(card_code) AS cc, account_id, COUNT(*)
-FROM cards GROUP BY cc, account_id HAVING COUNT(*) > 1;
-SELECT LOWER(discord_id) AS dd, account_id, COUNT(*)
-FROM buyers GROUP BY dd, account_id HAVING COUNT(*) > 1;
-
--- is a function available at all?
-SHOW BUILTINS LIKE 'GET_LOCK';
-```
+| Symptom | Most likely cause | Look at |
+|---|---|---|
+| `1210 Incorrect arguments to LIMIT` | `?` bound as `DOUBLE` | §5 — inline validated integers |
+| Unique key lets "duplicates" through | binary collation | §6 — `COLLATE` on the column, or normalise |
+| Search returns fewer rows than on MySQL | case-sensitive `LIKE` | §6 |
+| Deleting a parent leaves orphan rows | cascades not enforced | §8 — `@@foreign_key_checks` |
+| Import / bulk write 10–100× slower | autocommit per row | §9 — chunk + transaction |
+| `9007` / `1213` under load | hot rows, no retry policy | §9, §14 |
+| `9006` on a long report | transaction outlived GC | §9 — shorten or split the read |
+| Page 500 slow, page 1 fine | deep `OFFSET` | §12 — keyset pagination |
+| Sudden connection errors, SQL looks fine | quota / idle timeout / recycle | §13 |
+| `1105` with a useless message | TiDB masks the internal error | §14 — log `errno` + `sqlState` |
+| Migration half-applied | DDL implicit commit | §11 — make migrations idempotent |
+| "Unused index" report errors or is empty | `performance_schema` has no such table on TiDB | §11 — use `TIDB_INDEX_USAGE` (v8.0+) or structural analysis |
+| `ORDER BY` on a long list is slow | expression ordering cannot use an index | §12 — generated column |
 
 ---
 
-## 15. Where TiDB-touching code lives
+## 17. New-project pre-flight (paste-ready)
 
-| File | Why it matters |
-|------|----------------|
-| `src/lib/Database/connection.db.ts` | pool config, TLS, `ensureDatabaseExists()` (`SHOW DATABASES LIKE ?`, `CREATE DATABASE`) |
-| `src/lib/Database/init.db.ts` | single-init pool + migrations |
-| `src/lib/Database/migration.runner.db.ts` | client-side SQL splitting, `DELIMITER`, per-statement `query()` |
-| `src/lib/Database/migration.table.db.ts` | `TIMESTAMP DEFAULT CURRENT_TIMESTAMP` — relies on `explicit_defaults_for_timestamp` |
-| `src/lib/Database/create.index.db.ts` | dev-mode drop/recreate of every index; `performance_schema` usage stats (empty on TiDB) |
-| `src/lib/Database/Index/Indexing.ts` | the index list that must exist on TiDB too |
-| `src/lib/Database/Dump/LATEST_SCHEMA.sql` | FK cascades that may not be enforced; no explicit collation |
-| `src/app/api/admin/audit-logs/route.ts` | the original "inline LIMIT/OFFSET" reference implementation |
-| `src/app/api/dashboard/accounts/[accountId]/{completed,activity,buyers,cards}/route.ts` | paginated queries fixed for TiDB |
-| `src/app/api/dashboard/accounts/[accountId]/orders/bulk-import/route.ts` | autocommit-per-row writes — slow on TiDB |
+Before the first commit that touches TiDB:
+
+- [ ] Ran §4 and recorded version, tier, region, `sql_mode`, collation, timezone, `tidb_txn_mode`
+- [ ] Pool config reviewed (§13): TLS, keep-alive, UTC, `connectionLimit` sized to the tier
+- [ ] Every paginated query uses inlined, validated `LIMIT` / `OFFSET` (§5)
+- [ ] Every text column that is compared or uniquely indexed has an explicit `COLLATE` (§6)
+- [ ] No correctness depends on `ON DELETE CASCADE` (§8)
+- [ ] Writes are batched; no autocommit loop outside small admin paths (§9)
+- [ ] Transactions never span an external API call, and all have a duration budget (§9)
+- [ ] No stored procedures / triggers / `FULLTEXT` / `SPATIAL` in the design (§10)
+- [ ] Migrations are idempotent and split into single-operation `ALTER`s (§11)
+- [ ] Error handling matches `errno` / `sqlState`, logs `sql`, and retries only idempotent work (§14)
+- [ ] Dates are UTC end to end and `TIMESTAMP` columns have explicit defaults (§7)
+- [ ] List endpoints have a count strategy, a page cap, or cursor pagination (§12)
+- [ ] A `README_PROJECT_SPECIFIC_DB_INSTRUCTIONS.md` exists for the facts unique to this project
 
 ---
 
-## 16. Quick mental model
+## 18. Sources
 
-MySQL on a single box: one process, one storage engine, local transaction, cheap commits,
-collation chosen by the server, cascades enforced.
+PingCAP documentation, consulted for the facts above. Check the version selector on each page — TiDB
+moves quickly:
 
-TiDB: SQL layer (stateless) + PD (metadata/TSo) + TiKV (sharded regions, Raft). Every commit is a
-distributed 2PC that takes a TSO timestamp, plans are cost-based across regions, DDL is online
-(it does not lock the table for writes), and the defaults were chosen for a distributed system
-(binary collation, online DDL, no procedures/triggers, integer-typed LIMIT). Most "TiDB broke my
-app" cases are one of four things: parameter/wire types, collation, cascade assumptions, or
-long/oversized transactions.
+- MySQL Compatibility — <https://docs.pingcap.com/tidb/stable/mysql-compatibility>
+- TiDB Limitations — <https://docs.pingcap.com/tidb/stable/tidb-limitations>
+- Transaction Overview — <https://docs.pingcap.com/tidb/stable/transaction-overview>
+- `FOREIGN KEY` constraints — <https://docs.pingcap.com/tidb/stable/foreign-key>
+- Character Set and Collation — <https://docs.pingcap.com/tidb/stable/character-set-collations>
+- Error Codes — <https://docs.pingcap.com/tidb/stable/error-codes>
+- TiDB Cloud limitations and quotas — <https://docs.pingcap.com/tidbcloud/>
+- `mysql2` parameter encoding — `node_modules/mysql2/lib/packets/encode_parameter.js`
 
+Where this document says "version-dependent", treat the docs as a starting point and the cluster as
+the truth. Run §4, paste the output into the project-specific file, and only then decide.
+
+---
+
+## 19. One-paragraph recap
+
+TiDB is MySQL-compatible enough to migrate to in a day and different enough to break you in a week.
+Parameter wire types, collation, cascade assumptions and transaction size are the four failure
+families; pagination, counts, search and per-row writes are the four performance families. Verify the
+cluster instead of assuming MySQL defaults, declare collation explicitly, keep transactions short and
+small, and log numeric error codes rather than messages.
