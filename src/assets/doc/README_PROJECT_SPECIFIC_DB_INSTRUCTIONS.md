@@ -108,8 +108,10 @@ Consequences for this app:
   Data that could not previously exist can now be inserted, and existing rows may need a
   case-insensitive de-duplication audit.
 - **`LIKE` filters are now case-sensitive** (`buyers.discord_id`, `cards.card_code`, `audit_logs`).
-  Those routes pass both `%search%` and `%search.toUpperCase()%`; that only works because card
-  codes are uppercase — a lower/mixed-case value will not match.
+  Card codes are stored **lower-case** (`orders` and `orders/bulk-import` both call
+  `.toLowerCase()` before insert), so matching on the raw column only works for a lower-case
+  search term. `/completed` therefore folds both sides: `LOWER(c.card_code) LIKE ?` with a
+  lower-cased pattern. Never upper-case the search term — on `utf8mb4_bin` it cannot match.
 - **`ORDER BY` on text follows binary order** now, which matters if any UI sorts strings.
 
 Decisions still open (pick one, do not mix):
