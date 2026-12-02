@@ -117,8 +117,12 @@ export async function GET(
     }
 
     if (search) {
-      whereClause += " AND (b.discord_id LIKE ? OR c.card_code LIKE ?)";
-      queryParams.push(`%${search}%`, `%${search.toUpperCase()}%`);
+      // Card codes are stored lower-case and the cluster uses a binary (case-sensitive)
+      // collation, so fold both sides before matching instead of upper-casing the term.
+      const searchPattern = `%${search.toLowerCase()}%`;
+      whereClause +=
+        " AND (LOWER(b.discord_id) LIKE ? OR LOWER(c.card_code) LIKE ?)";
+      queryParams.push(searchPattern, searchPattern);
     }
 
     const [countResult] = await pool.execute<CountRow[]>(
