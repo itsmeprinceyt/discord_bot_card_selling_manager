@@ -66,29 +66,7 @@ export function hasOwnBuyerId(
   return findOwnBuyerIdLines(rawText, ownDiscordId).length > 0;
 }
 
-const MAX_PREVIEW_LINE_LENGTH = 80;
-
-/**
- * Builds the line list appended to the warning dialog so the user can see
- * exactly which imported lines contain their own user ID.
- */
-export function buildOwnUserIdLinesMessage(
-  lines: OwnUserIdLine[],
-  maxLines = 3,
-): string {
-  if (lines.length === 0) return "";
-
-  const shown = lines.slice(0, maxLines).map((l) => {
-    const preview =
-      l.text.length > MAX_PREVIEW_LINE_LENGTH
-        ? `${l.text.slice(0, MAX_PREVIEW_LINE_LENGTH)}…`
-        : l.text;
-    return `Line ${l.lineNumber}: ${preview}`;
-  });
-
-  if (lines.length > maxLines) {
-    shown.push(`…and ${lines.length - maxLines} more`);
-  }
-
-  return shown.join("\n");
+/** Formats one flagged line for display in the warning UI. */
+export function formatOwnUserIdLine(line: OwnUserIdLine): string {
+  return `Line ${line.lineNumber}: ${line.text}`;
 }
