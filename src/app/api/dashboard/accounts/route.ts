@@ -15,10 +15,15 @@ import {
   RedisKeyService,
 } from "../../../../services/RedisKey.service";
 import { getRedis } from "../../../../lib/Redis/redis.config";
+import {
+  isValidDiscordId,
+  normalizeDiscordId,
+} from "../../../../utils/Dashboard/ownUserId.util";
 
 interface AccountRow extends RowDataPacket {
   id: string;
   name: string;
+  discord_id: string | null;
   game_type: GameType;
   created_at: string;
   pending_count: number;
@@ -32,6 +37,7 @@ interface IdRow extends RowDataPacket {
 interface AccountListItem {
   id: string;
   name: string;
+  discord_id: string | null;
   game_type: GameType;
   created_at: string;
   pending_count: number;
@@ -89,6 +95,7 @@ export async function GET(req: Request) {
     const [rows] = await pool.execute<AccountRow[]>(
       `SELECT a.id,
               a.name,
+              a.discord_id,
               a.game_type,
               a.created_at,
               COALESCE(p.pending_count, 0) AS pending_count,
@@ -114,6 +121,7 @@ export async function GET(req: Request) {
     const accounts: AccountListItem[] = rows.map((r) => ({
       id: r.id,
       name: r.name,
+      discord_id: r.discord_id ?? null,
       game_type: r.game_type,
       created_at: r.created_at,
       pending_count: Number(r.pending_count),
@@ -154,6 +162,7 @@ export async function POST(req: Request) {
     const body = await req.json().catch(() => ({}));
     const name = String(body?.name ?? "").trim();
     const gameType = String(body?.game_type ?? "").trim() as GameType;
+    const discordId = normalizeDiscordId(body?.discord_id);
 
     if (!name) {
       return NextResponse.json(
@@ -171,6 +180,13 @@ export async function POST(req: Request) {
     if (!Object.keys(GAME_LABEL).includes(gameType)) {
       return NextResponse.json(
         { ok: false, error: "Invalid game type" },
+        { status: 400 },
+      );
+    }
+
+    if (discordId && !isValidDiscordId(discordId)) {
+      return NextResponse.json(
+        { ok: false, error: "User ID must contain digits only" },
         { status: 400 },
       );
     }
@@ -195,8 +211,8 @@ export async function POST(req: Request) {
     });
 
     await pool.execute(
-      "INSERT INTO accounts (id, name, user_id, game_type) VALUES (?, ?, ?, ?)",
-      [accountId, name, userId, gameType],
+      "INSERT INTO accounts (id, name, user_id, game_type, discord_id) VALUES (?, ?, ?, ?, ?)",
+      [accountId, name, userId, gameType, discordId || null],
     );
 
     await pool.execute(
@@ -220,7 +236,12 @@ export async function POST(req: Request) {
 
     return NextResponse.json({
       ok: true,
-      account: { id: accountId, name, game_type: gameType },
+      account: {
+        id: accountId,
+        name,
+        game_type: gameType,
+        discord_id: discordId || null,
+      },
     });
   } catch (err) {
     console.error("POST /api/accounts failed:", err);

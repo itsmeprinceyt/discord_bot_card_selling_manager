@@ -10,7 +10,12 @@ import {
   GameType,
   GAME_LABEL,
 } from "../../../../utils/Dashboard/accountLabels";
+import {
+  normalizeDiscordId,
+  OWN_USER_ID_WARNING,
+} from "../../../../utils/Dashboard/ownUserId.util";
 import SkeletonBlock from "../../../(components)/SkeletonBlock";
+import ConfirmDialog from "../../../(components)/ConfirmDialog";
 
 /* ------------------------------------------------------------------ */
 /*  Skeleton                                                           */
@@ -75,6 +80,7 @@ export default function AddOrderPage() {
 
   const [account, setAccount] = useState<{
     game_type: GameType;
+    discord_id: string | null;
   } | null>(null);
 
   const [discordId, setDiscordId] = useState("");
@@ -88,6 +94,7 @@ export default function AddOrderPage() {
   } | null>(null);
   const [loading, setLoading] = useState(false);
   const [isReady, setIsReady] = useState(false);
+  const [showOwnIdWarning, setShowOwnIdWarning] = useState(false);
 
   // Synchronous double-submit guard — checked before setLoading can even flush.
   const submittingRef = useRef(false);
@@ -139,20 +146,12 @@ export default function AddOrderPage() {
     localStorage.setItem(`currency_${accountId}`, value);
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-
+  const submitOrder = async () => {
     // ── Synchronous guard ────────────────────────────────────────────────
     // Placed BEFORE any state update so two rapid clicks / Enter presses in
     // the same tick cannot both proceed. setLoading(true) is async, so
     // relying on it alone is not sufficient.
     if (submittingRef.current) return;
-
-    // Basic client-side sanity — don't even hit the API with empty fields
-    if (!discordId.trim() || !cardCode.trim() || !priceTier.trim()) {
-      setResult({ type: "error", message: "All fields are required" });
-      return;
-    }
 
     submittingRef.current = true;
     setLoading(true);
@@ -192,6 +191,35 @@ export default function AddOrderPage() {
       submittingRef.current = false;
       setLoading(false);
     }
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+
+    if (submittingRef.current) return;
+
+    // Basic client-side sanity — don't even hit the API with empty fields
+    if (!discordId.trim() || !cardCode.trim() || !priceTier.trim()) {
+      setResult({ type: "error", message: "All fields are required" });
+      return;
+    }
+
+    // Warn when the buyer is this account's own user ID. The warning is
+    // advisory: either choice dismisses it and submits the order anyway.
+    if (
+      account?.discord_id &&
+      normalizeDiscordId(discordId) === account.discord_id
+    ) {
+      setShowOwnIdWarning(true);
+      return;
+    }
+
+    void submitOrder();
+  };
+
+  const handleOwnIdWarningDismiss = () => {
+    setShowOwnIdWarning(false);
+    void submitOrder();
   };
 
   if (!isReady) {
@@ -322,6 +350,16 @@ export default function AddOrderPage() {
           </button>
         </form>
       </div>
+
+      <ConfirmDialog
+        isOpen={showOwnIdWarning}
+        onClose={handleOwnIdWarningDismiss}
+        onConfirm={handleOwnIdWarningDismiss}
+        title={OWN_USER_ID_WARNING.title}
+        message={OWN_USER_ID_WARNING.message}
+        confirmText={OWN_USER_ID_WARNING.confirmText}
+        cancelText={OWN_USER_ID_WARNING.cancelText}
+      />
     </main>
   );
 }
