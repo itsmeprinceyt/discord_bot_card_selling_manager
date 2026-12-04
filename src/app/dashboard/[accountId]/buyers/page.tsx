@@ -16,6 +16,10 @@ import toast from "react-hot-toast";
 import ConfirmDialog from "../../../(components)/ConfirmDialog";
 import getAxiosErrorMessage from "../../../../utils/Auth/Auth.AxiosHelper";
 import SkeletonBlock from "../../../(components)/SkeletonBlock";
+import {
+  formatTradeSummaryCopy,
+  pickTradeCopyStyle,
+} from "../../../../utils/Dashboard/tradeCopyFormat";
 
 interface BuyerOrder {
   id: string;
@@ -415,7 +419,14 @@ export default function BuyersPage() {
       return;
     }
     const summary = getActiveSummary();
-    navigator.clipboard.writeText(`${codes.join(", ")} ( ${summary} )`);
+    navigator.clipboard.writeText(
+      formatTradeSummaryCopy(
+        buyer.discord_id,
+        codes,
+        summary,
+        pickTradeCopyStyle(),
+      ),
+    );
     setCopiedSummary(true);
     setTimeout(() => setCopiedSummary(false), 2000);
   };
@@ -630,6 +641,7 @@ export default function BuyersPage() {
                   Preview (active only):
                 </div>
                 <div className="wrap-break-word font-mono text-xs text-neutral-400">
+                  {formatDiscordId(buyer.discord_id)}{" "}
                   {getActiveCodes().join(", ")} ( {getActiveSummary()} )
                 </div>
               </div>
