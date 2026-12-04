@@ -25,7 +25,7 @@ Record the verified values here; the general file says why each one matters.
 | `@@tidb_txn_mode` | _expected `pessimistic`_ | — |
 | `@@foreign_key_checks` | _must be re-checked — cascades depend on it_ | — |
 | App-visible behaviour | TLS 1.2 min in production, pool `connectionLimit: 10` | `src/lib/Database/connection.db.ts` |
-| Index-usage statistics | `performance_schema` missing → expect `INFORMATION_SCHEMA.TIDB_INDEX_USAGE` on v8.0+ (see §7) | `src/lib/Database/index.usage.db.ts` |
+| Index-usage statistics | `performance_schema` missing → `INFORMATION_SCHEMA.TIDB_INDEX_USAGE` on v8.0+ works, but counters are in-memory and reset on restart, so this repo does no index-usage reporting at all (see §7) | — |
 
 Until the blanks are filled, treat every collation/FK/timezone statement below as *observed
 behaviour*, not a guarantee.
@@ -179,7 +179,6 @@ parent side needs an index.
 |-------|-------------------|
 | `src/lib/Database/migration.runner.db.ts` | Splits scripts client-side, honours `DELIMITER`, runs statements one-by-one via `query()`. DDL implicitly commits, so a failing migration leaves partial state — keep every migration idempotent. |
 | `src/lib/Database/create.index.db.ts` — `setupIndexes()` | In **development** it drops and recreates every index on every boot. Against the cloud cluster that is a pile of online DDL + Request Units: set `manualSkipIndexing = true` when a dev server points at TiDB Cloud. |
-| `src/lib/Database/index.usage.db.ts` — `reportIndexUsage()` | Portable audit. Probes `performance_schema` → `CLUSTER_TIDB_INDEX_USAGE` → `TIDB_INDEX_USAGE` → MariaDB `INDEX_STATISTICS`, then falls back to structural duplicate/prefix analysis when the server has no statistics (e.g. TiDB < 8.0). Never throws, every query is time-boxed, and `INDEX_USAGE_REPORT=off` disables it. |
 | `src/lib/Database/connection.db.ts` — `ensureDatabaseExists()` | `CREATE DATABASE` / `SHOW DATABASES LIKE ?` work, but the cloud user has no `SUPER`: `SET GLOBAL ...` is refused, session scope only. |
 | `src/lib/Database/migration.table.db.ts` | Uses `TIMESTAMP DEFAULT CURRENT_TIMESTAMP`, which relies on `explicit_defaults_for_timestamp = ON` (always ON in TiDB). Keep declaring defaults explicitly. |
 | `src/lib/Database/Index/Indexing.ts` | The index list that must exist on the cluster too — verify after every migration (§9). |
@@ -254,8 +253,7 @@ GROUP BY dd, account_id HAVING COUNT(*) > 1;
 | `src/lib/Database/init.db.ts` | Single-init pool + migrations |
 | `src/lib/Database/migration.runner.db.ts` | Client-side SQL splitting, `DELIMITER`, per-statement `query()` |
 | `src/lib/Database/migration.table.db.ts` | `TIMESTAMP DEFAULT CURRENT_TIMESTAMP` behaviour |
-| `src/lib/Database/create.index.db.ts` | Dev-mode index drop/recreate; calls the portable audit |
-| `src/lib/Database/index.usage.db.ts` | Portable index audit: usage statistics from any supported source + structural redundancy |
+| `src/lib/Database/create.index.db.ts` | Dev-mode index drop/recreate; no index audit |
 | `src/lib/Database/Index/Indexing.ts` | Index list that must also exist on TiDB |
 | `src/lib/Database/Index/README.md` | Notes on the index convention |
 | `src/lib/Database/Dump/LATEST_SCHEMA.sql` | FK cascades that may not be enforced; no explicit collation |
