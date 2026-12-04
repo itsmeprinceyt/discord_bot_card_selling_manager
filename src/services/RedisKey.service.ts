@@ -1,4 +1,4 @@
-import { ONE_HOUR, FIVE_MINUTES, ONE_MINUTE } from "../utils/TTL.util";
+import { ONE_HOUR, FIVE_MINUTES, ONE_MINUTE, ONE_DAY } from "../utils/TTL.util";
 import { getDBName } from "../utils/ValueFetcher/getDBName.util";
 import { getProduction } from "../utils/ValueFetcher/getProduction.util";
 import { getRedis } from "../lib/Redis/redis.config";
@@ -41,6 +41,26 @@ export class RedisKeyService {
     return {
       redis_key: `${dbName}:total_accounts:${env}`,
       redis_ttl: ONE_HOUR,
+    };
+  }
+
+  /* ────────────────────── invite-code protection keys ────────────────────── */
+
+  static unlockAttempts(ip: string): RedisKeyEntry {
+    const env = getProduction();
+    const dbName = getDBName();
+    return {
+      redis_key: `${dbName}:unlock_attempts:${env}:${encodeURIComponent(ip)}`,
+      redis_ttl: ONE_DAY,
+    };
+  }
+
+  static unlockCooldown(ip: string): RedisKeyEntry {
+    const env = getProduction();
+    const dbName = getDBName();
+    return {
+      redis_key: `${dbName}:unlock_cooldown:${env}:${encodeURIComponent(ip)}`,
+      redis_ttl: ONE_DAY,
     };
   }
 
