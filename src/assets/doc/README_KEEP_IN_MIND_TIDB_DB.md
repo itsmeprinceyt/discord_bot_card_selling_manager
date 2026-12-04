@@ -373,8 +373,8 @@ tidb_enable_check_constraint = ON`, v7.2.0+) and FK cascades (§8). Validate in 
 - `performance_schema` is **mostly empty on TiDB** — index-usage tooling built on it returns
   nothing meaningful. TiDB v8.0+ instead exposes `INFORMATION_SCHEMA.TIDB_INDEX_USAGE` (per node)
   and `CLUSTER_TIDB_INDEX_USAGE` (all nodes); both are in-memory, reset on restart and lag by up to
-  five minutes. Feature-detect the source and fall back to structural analysis (duplicate /
-  prefix-covered indexes) on older builds, instead of reporting every index as unused.
+  five minutes, so "0 accesses" only ever means "0 since the last restart". Never drop an index on
+  that signal, and do not build an unused-index report on it.
 - Cloud users typically lack `SUPER`: `SET GLOBAL …` is refused, session scope only. `CREATE
   DATABASE` works; server-level administration does not.
 
