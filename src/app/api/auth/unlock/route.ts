@@ -1,5 +1,33 @@
 import { NextResponse } from "next/server";
 import { matchInviteCode } from "../../../../utils/getInviteCode.util";
+import { getClientIpFromHeaders } from "../../../../utils/Request/getClientIp.util";
+import { unlockAttempts } from "../../../../services/UnlockAttempt.service";
+
+function formatRetryDuration(totalSeconds: number): string {
+  const hours = Math.ceil(totalSeconds / 3600);
+  if (hours >= 1) return `${hours} hour${hours === 1 ? "" : "s"}`;
+
+  const minutes = Math.max(1, Math.ceil(totalSeconds / 60));
+  return `${minutes} minute${minutes === 1 ? "" : "s"}`;
+}
+
+function lockedResponse(retryAfterSeconds: number): NextResponse {
+  const retryAfter = Math.max(1, retryAfterSeconds);
+
+  return NextResponse.json(
+    {
+      ok: false,
+      error: `Too many failed attempts. Try again in ${formatRetryDuration(
+        retryAfter,
+      )}.`,
+      retryAfterSeconds: retryAfter,
+    },
+    {
+      status: 429,
+      headers: { "Retry-After": retryAfter.toString() },
+    },
+  );
+}
 
 /**
  * ## `POST /api/auth/unlock`
@@ -33,7 +61,15 @@ import { matchInviteCode } from "../../../../utils/getInviteCode.util";
  * |--------|---------------------------------------|-----------------------------|
  * | 200    | `{ ok: true }` + cookie               | Code accepted               |
  * | 400    | `{ ok: false }`                       | Malformed request body      |
- * | 401    | `{ ok: false, error: "Invalid code" }`| Code did not match anything |
+ * | 401    | `{ ok: false, error, remainingAttempts }` | Code did not match anything |
+ * | 429    | `{ ok: false, error, retryAfterSeconds }` | IP is cooling down          |
+ *
+ * ### Brute-force protection
+ *
+ * Five failed verifications from the same IP inside a 24-hour window put that
+ * IP on a 24-hour cooldown (Redis-backed). A successful verification clears
+ * the counter. While cooling down, every POST returns `429` with a
+ * `Retry-After` header and the submitted code is never evaluated.
  *
  * ### Cookie
  *
@@ -44,7 +80,13 @@ import { matchInviteCode } from "../../../../utils/getInviteCode.util";
  * - `maxAge: 600` (10 minutes) — plenty for the Google OAuth round-trip
  */
 export async function POST(req: Request) {
+  const ip = getClientIpFromHeaders(req.headers);
+
   try {
+    // Check the cooldown before evaluating the submitted code.
+    const state = await unlockAttempts.getState(ip);
+    if (state.blocked) return lockedResponse(state.retryAfterSeconds);
+
     const { code } = await req.json();
 
     if (typeof code !== "string" || !code) {
@@ -54,11 +96,22 @@ export async function POST(req: Request) {
     const match = await matchInviteCode(code);
 
     if (!match) {
+      const failure = await unlockAttempts.registerFailure(ip);
+
+      if (failure.blocked) return lockedResponse(failure.retryAfterSeconds);
+
       return NextResponse.json(
-        { ok: false, error: "Invalid code" },
+        {
+          ok: false,
+          error: "Invalid code",
+          remainingAttempts: failure.remainingAttempts,
+        },
         { status: 401 },
       );
     }
+
+    // Correct code: clear the per-IP failure state.
+    await unlockAttempts.reset(ip);
 
     const res = NextResponse.json({ ok: true });
 

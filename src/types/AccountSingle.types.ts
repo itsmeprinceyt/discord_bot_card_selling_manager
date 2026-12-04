@@ -3,6 +3,7 @@ import { GameType } from "../utils/Dashboard/accountLabels";
 export interface AccountSingleType {
   id: string;
   name: string;
+  discord_id: string | null;
   game_type: GameType;
   created_at: string;
 }

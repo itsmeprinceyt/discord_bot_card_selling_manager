@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { getDBName } from "../../utils/ValueFetcher/getDBName.util";
+import { getClientIpFromHeaders } from "../../utils/Request/getClientIp.util";
 
 /**
  * @description A comprehensive rate limiting system using Redis with Lua scripting
@@ -78,83 +79,8 @@ export class RateLimiter {
     enabled: true,
   };
 
-  private static getValidIp(ip: string): string | null {
-    if (!ip) return null;
-
-    const localIps = [
-      "::1",
-      "127.0.0.1",
-      "localhost",
-      "0:0:0:0:0:0:0:1",
-      "::ffff:127.0.0.1",
-    ];
-    if (localIps.includes(ip.toLowerCase())) return null;
-
-    const cleanIp = ip.split(":")[0];
-
-    const ipv4Regex =
-      /^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$/;
-    if (ipv4Regex.test(cleanIp)) return cleanIp;
-
-    const ipv6Regex = /^([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}$/;
-    if (ipv6Regex.test(cleanIp)) return cleanIp;
-
-    return null;
-  }
-
   static getClientIp(request: NextRequest, config: RateLimitConfig): string {
-    const ipHeaders = config.trustProxy
-      ? [
-          "cf-connecting-ip", // Cloudflare
-          "x-real-ip", // Nginx, Apache
-          "x-forwarded-for", // Standard proxy header
-          "x-client-ip", // Custom headers
-        ]
-      : []; // If not trusting proxy, skip header checks
-
-    if (config.trustProxy) {
-      for (const header of ipHeaders) {
-        const value = request.headers.get(header);
-        if (value) {
-          // Handle x-forwarded-for which can contain multiple IPs
-          if (header === "x-forwarded-for") {
-            const ips = value.split(",").map((ip) => ip.trim());
-            // Get the first valid IP (client's original IP)
-            for (const ip of ips) {
-              const validIp = this.getValidIp(ip);
-              if (validIp) return validIp;
-            }
-          } else {
-            const validIp = this.getValidIp(value);
-            if (validIp) return validIp;
-          }
-        }
-      }
-    }
-
-    return this.generateFingerprint(request);
-  }
-
-  private static generateFingerprint(request: NextRequest): string {
-    const components = [
-      request.headers.get("user-agent") || "unknown",
-      request.headers.get("accept-language") || "unknown",
-      request.headers.get("accept-encoding") || "unknown",
-      request.headers.get("sec-ch-ua-platform") || "unknown",
-    ];
-
-    const fingerprint = components.join("|");
-    return `ip_fingerprint_${this.simpleHash(fingerprint)}`;
-  }
-
-  private static simpleHash(str: string): string {
-    let hash = 0;
-    for (let i = 0; i < str.length; i++) {
-      const char = str.charCodeAt(i);
-      hash = (hash << 5) - hash + char;
-      hash = hash & hash;
-    }
-    return Math.abs(hash).toString(36).substring(0, 10);
+    return getClientIpFromHeaders(request.headers, config.trustProxy);
   }
 
   private static async getRedisClient() {
