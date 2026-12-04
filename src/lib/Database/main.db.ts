@@ -19,7 +19,13 @@ export async function initServer() {
       console.log(
         `[SERVER - ENV] ➤ Running in ${isProduction ? "production" : "development"} mode`,
       );
-    })();
+    })().catch((err) => {
+      // Never cache a rejection: a transient DB error (cold TiDB, network blip, migration
+      // deadlock) would otherwise poison this warm instance until the platform recycles it.
+      // Clearing the promise lets the next request retry from scratch.
+      initializedPromise = null;
+      throw err;
+    });
   }
   return initializedPromise;
 }
