@@ -23,7 +23,9 @@ import {
   cleanBulkLine,
 } from "../../../../utils/Dashboard/bulkImportParser";
 import {
-  hasOwnBuyerId,
+  findOwnBuyerIdLines,
+  formatOwnUserIdLine,
+  OwnUserIdLine,
   OWN_USER_ID_WARNING,
 } from "../../../../utils/Dashboard/ownUserId.util";
 import { BulkImportResult } from "../../../../types/BulkImport.types";
@@ -158,7 +160,15 @@ export default function BulkImportPage() {
   const [ownIdWarning, setOwnIdWarning] = useState<{
     isOpen: boolean;
     context: "extract" | "import";
-  }>({ isOpen: false, context: "import" });
+    lines: OwnUserIdLine[];
+  }>({ isOpen: false, context: "import", lines: [] });
+
+  // Live detection while editing, so the offending lines are flagged in
+  // the form (red border + line numbers) even before the import is clicked.
+  const ownIdLines = useMemo(
+    () => findOwnBuyerIdLines(text, account?.discord_id),
+    [text, account?.discord_id],
+  );
 
   const [undoStack, setUndoStack] = useState<string[]>([]);
 
@@ -242,8 +252,9 @@ export default function BulkImportPage() {
     // Block the request before it is sent when the batch contains this
     // account's own user ID. "Yes, my bad" cancels; "No, it's intentional"
     // closes the dialog and proceeds with the import.
-    if (hasOwnBuyerId(text, account?.discord_id)) {
-      setOwnIdWarning({ isOpen: true, context: "import" });
+    const hits = findOwnBuyerIdLines(text, account?.discord_id);
+    if (hits.length > 0) {
+      setOwnIdWarning({ isOpen: true, context: "import", lines: hits });
       return;
     }
 
@@ -309,10 +320,11 @@ export default function BulkImportPage() {
     setSkipped(output.skipped);
     setOtherCurrencies(output.otherCurrencies);
 
-    // Informational check on extraction — the popup is shown before the
-    // output is treated as ready, and either choice only closes it.
-    if (hasOwnBuyerId(outputText, account?.discord_id)) {
-      setOwnIdWarning({ isOpen: true, context: "extract" });
+    // Informational check on extraction — the popup lists the offending
+    // lines and either choice only closes it.
+    const hits = findOwnBuyerIdLines(outputText, account?.discord_id);
+    if (hits.length > 0) {
+      setOwnIdWarning({ isOpen: true, context: "extract", lines: hits });
     }
   };
 
@@ -563,8 +575,33 @@ export default function BulkImportPage() {
                 onChange={(e) => setRawText(e.target.value)}
                 placeholder={`<@1402731478122631289> sv b1open 500 silver\n<@1402731478122631289> sv aq3irr 500 w/ wist`}
                 rows={6}
-                className="w-full rounded-lg border border-neutral-800 bg-neutral-950 px-3 py-2.5 text-sm text-neutral-100 placeholder-neutral-600 outline-none transition focus:border-neutral-600 resize-y"
+                className={`w-full rounded-lg border bg-neutral-950 px-3 py-2.5 text-sm text-neutral-100 placeholder-neutral-600 outline-none transition resize-y ${
+                  ownIdLines.length > 0
+                    ? "border-red-500/50 focus:border-red-500/70"
+                    : "border-neutral-800 focus:border-neutral-600"
+                }`}
               />
+              {ownIdLines.length > 0 && (
+                <div className="mt-2 space-y-1 rounded-lg border border-red-500/20 bg-red-500/10 p-3">
+                  <p className="text-xs font-medium text-red-500">
+                    Your user ID appears on{" "}
+                    {ownIdLines.length === 1
+                      ? "this line"
+                      : `${ownIdLines.length} lines`}
+                    :
+                  </p>
+                  <div className="max-h-32 space-y-1 overflow-y-auto">
+                    {ownIdLines.map((line) => (
+                      <p
+                        key={line.lineNumber}
+                        className="break-all font-mono text-xs text-red-500"
+                      >
+                        {formatOwnUserIdLine(line)}
+                      </p>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
 
             <button
@@ -632,7 +669,29 @@ export default function BulkImportPage() {
         onClose={handleOwnIdWarningClose}
         onConfirm={handleOwnIdWarningConfirm}
         title={OWN_USER_ID_WARNING.title}
-        message={OWN_USER_ID_WARNING.message}
+        message={
+          ownIdWarning.lines.length > 0 ? (
+            <>
+              {OWN_USER_ID_WARNING.message}
+              {"\n\n"}
+              {ownIdWarning.context === "extract"
+                ? "In the extracted output:"
+                : "In the import text:"}
+              <div className="mt-1 max-h-40 space-y-1 overflow-y-auto rounded-md border border-red-500/20 bg-red-500/10 p-2">
+                {ownIdWarning.lines.map((line) => (
+                  <p
+                    key={line.lineNumber}
+                    className="break-all font-mono text-xs text-red-500"
+                  >
+                    {formatOwnUserIdLine(line)}
+                  </p>
+                ))}
+              </div>
+            </>
+          ) : (
+            OWN_USER_ID_WARNING.message
+          )
+        }
         confirmText={OWN_USER_ID_WARNING.confirmText}
         cancelText={OWN_USER_ID_WARNING.cancelText}
       />
