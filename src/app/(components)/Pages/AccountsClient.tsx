@@ -106,11 +106,13 @@ export default function AccountsClient({ firstName }: { firstName: string }) {
   const [showCreate, setShowCreate] = useState(false);
   const [createName, setCreateName] = useState("");
   const [createGameType, setCreateGameType] = useState<GameType>("SOFI");
+  const [createUserId, setCreateUserId] = useState("");
   const [createError, setCreateError] = useState("");
   const [creating, setCreating] = useState(false);
 
   const [renameTarget, setRenameTarget] = useState<AccountItem | null>(null);
   const [renameValue, setRenameValue] = useState("");
+  const [renameUserId, setRenameUserId] = useState("");
   const [renameError, setRenameError] = useState("");
   const [renaming, setRenaming] = useState(false);
 
@@ -184,14 +186,20 @@ export default function AccountsClient({ firstName }: { firstName: string }) {
     try {
       await axios.post(
         "/api/dashboard/accounts",
-        { name: createName, game_type: createGameType },
+        {
+          name: createName,
+          game_type: createGameType,
+          discord_id: createUserId.trim() || null,
+        },
         { withCredentials: true },
       );
 
       setShowCreate(false);
       setCreateName("");
       setCreateGameType("SOFI");
-      await fetchAccounts();
+      setCreateUserId("");
+      // Force-refresh so the list never renders a stale cached payload.
+      await fetchAccounts(true);
     } catch (err) {
       setCreateError(getAxiosErrorMessage(err, "Failed to create account"));
     } finally {
@@ -203,6 +211,7 @@ export default function AccountsClient({ firstName }: { firstName: string }) {
   function openRename(account: AccountItem) {
     setRenameTarget(account);
     setRenameValue(account.name);
+    setRenameUserId(account.discord_id ?? "");
     setRenameError("");
   }
 
@@ -214,12 +223,12 @@ export default function AccountsClient({ firstName }: { firstName: string }) {
     try {
       await axios.put(
         `/api/dashboard/accounts/${renameTarget.id}`,
-        { name: renameValue },
+        { name: renameValue, discord_id: renameUserId.trim() || null },
         { withCredentials: true },
       );
 
       setRenameTarget(null);
-      await fetchAccounts();
+      await fetchAccounts(true);
     } catch (err) {
       setRenameError(getAxiosErrorMessage(err, "Failed to rename account"));
     } finally {
@@ -241,7 +250,7 @@ export default function AccountsClient({ firstName }: { firstName: string }) {
           await axios.delete(`/api/dashboard/accounts/${account.id}`, {
             withCredentials: true,
           });
-          await fetchAccounts();
+          await fetchAccounts(true);
         } catch (err) {
           setPageError(getAxiosErrorMessage(err, "Failed to delete account"));
         } finally {
@@ -380,6 +389,11 @@ export default function AccountsClient({ firstName }: { firstName: string }) {
                     <p className="mt-0.5 truncate text-xs text-neutral-500">
                       {GAME_LABEL[account.game_type]}
                     </p>
+                    {account.discord_id && (
+                      <p className="mt-0.5 truncate text-[11px] text-neutral-500">
+                        {account.discord_id}
+                      </p>
+                    )}
                   </div>
                 </div>
                 <ChevronRight size={16} className="shrink-0 text-neutral-600" />
@@ -390,7 +404,7 @@ export default function AccountsClient({ firstName }: { firstName: string }) {
                   type="button"
                   onClick={() => openRename(account)}
                   className="flex h-full cursor-pointer items-center px-3 text-neutral-600 transition hover:text-neutral-200"
-                  aria-label="Rename"
+                  aria-label="Edit account"
                 >
                   <Pencil size={15} />
                 </button>
@@ -462,6 +476,16 @@ export default function AccountsClient({ firstName }: { firstName: string }) {
                 <option value="SOFI">SOFI (Silver &amp; Wist)</option>
                 <option value="KARUTA">KARUTA (Gold &amp; Tickets)</option>
               </select>
+              <input
+                type="text"
+                placeholder="User ID (optional)"
+                value={createUserId}
+                onChange={(e) => setCreateUserId(e.target.value)}
+                maxLength={64}
+                autoComplete="off"
+                inputMode="numeric"
+                className="w-full rounded-lg border border-neutral-800 bg-neutral-950 px-3 py-2.5 text-sm text-neutral-100 placeholder-neutral-600 outline-none transition focus:border-neutral-600"
+              />
               {createError && (
                 <p className="text-xs text-red-400">{createError}</p>
               )}
@@ -486,7 +510,7 @@ export default function AccountsClient({ firstName }: { firstName: string }) {
         </div>
       )}
 
-      {/* Rename modal */}
+      {/* Edit modal */}
       {renameTarget && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4"
@@ -499,7 +523,7 @@ export default function AccountsClient({ firstName }: { firstName: string }) {
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h2 className="text-base font-semibold text-neutral-100">
-                  Rename account
+                  Edit account
                 </h2>
                 <p className="mt-1 text-xs text-neutral-500">
                   {GAME_LABEL[renameTarget.game_type]}
@@ -523,6 +547,16 @@ export default function AccountsClient({ firstName }: { firstName: string }) {
                 required
                 autoFocus
                 className="w-full rounded-lg border border-neutral-800 bg-neutral-950 px-3 py-2.5 text-sm text-neutral-100 outline-none transition focus:border-neutral-600"
+              />
+              <input
+                type="text"
+                placeholder="User ID (optional)"
+                value={renameUserId}
+                onChange={(e) => setRenameUserId(e.target.value)}
+                maxLength={64}
+                autoComplete="off"
+                inputMode="numeric"
+                className="w-full rounded-lg border border-neutral-800 bg-neutral-950 px-3 py-2.5 text-sm text-neutral-100 placeholder-neutral-600 outline-none transition focus:border-neutral-600"
               />
               {renameError && (
                 <p className="text-xs text-red-400">{renameError}</p>

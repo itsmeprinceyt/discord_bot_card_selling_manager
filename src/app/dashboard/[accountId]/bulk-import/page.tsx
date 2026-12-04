@@ -22,8 +22,13 @@ import {
   extractOrders,
   cleanBulkLine,
 } from "../../../../utils/Dashboard/bulkImportParser";
+import {
+  hasOwnBuyerId,
+  OWN_USER_ID_WARNING,
+} from "../../../../utils/Dashboard/ownUserId.util";
 import { BulkImportResult } from "../../../../types/BulkImport.types";
 import SkeletonBlock from "../../../(components)/SkeletonBlock";
+import ConfirmDialog from "../../../(components)/ConfirmDialog";
 
 /* ------------------------------------------------------------------ */
 /*  Skeleton                                                           */
@@ -130,6 +135,7 @@ export default function BulkImportPage() {
 
   const [account, setAccount] = useState<{
     game_type: GameType;
+    discord_id: string | null;
   } | null>(null);
 
   const [text, setText] = useState("");
@@ -148,6 +154,11 @@ export default function BulkImportPage() {
     Record<string, number>
   >({});
   const [copied, setCopied] = useState(false);
+
+  const [ownIdWarning, setOwnIdWarning] = useState<{
+    isOpen: boolean;
+    context: "extract" | "import";
+  }>({ isOpen: false, context: "import" });
 
   const [undoStack, setUndoStack] = useState<string[]>([]);
 
@@ -198,9 +209,7 @@ export default function BulkImportPage() {
     localStorage.setItem(`bulk_currency_${accountId}`, value);
   };
 
-  const handleImport = async (e: React.FormEvent) => {
-    e.preventDefault();
-
+  const performImport = async () => {
     if (submittingRef.current) return;
     if (!text.trim()) return;
 
@@ -222,6 +231,33 @@ export default function BulkImportPage() {
       submittingRef.current = false;
       setLoading(false);
     }
+  };
+
+  const handleImport = (e: React.FormEvent) => {
+    e.preventDefault();
+
+    if (submittingRef.current) return;
+    if (!text.trim()) return;
+
+    // Block the request before it is sent when the batch contains this
+    // account's own user ID. "Yes, my bad" cancels; "No, it's intentional"
+    // closes the dialog and proceeds with the import.
+    if (hasOwnBuyerId(text, account?.discord_id)) {
+      setOwnIdWarning({ isOpen: true, context: "import" });
+      return;
+    }
+
+    void performImport();
+  };
+
+  const handleOwnIdWarningConfirm = () => {
+    setOwnIdWarning((prev) => ({ ...prev, isOpen: false }));
+  };
+
+  const handleOwnIdWarningClose = () => {
+    const context = ownIdWarning.context;
+    setOwnIdWarning((prev) => ({ ...prev, isOpen: false }));
+    if (context === "import") void performImport();
   };
 
   const handleUndo = () => {
@@ -267,9 +303,17 @@ export default function BulkImportPage() {
       currency: currencyType,
     });
 
-    setExtracted(output.lines.join("\n"));
+    const outputText = output.lines.join("\n");
+
+    setExtracted(outputText);
     setSkipped(output.skipped);
     setOtherCurrencies(output.otherCurrencies);
+
+    // Informational check on extraction — the popup is shown before the
+    // output is treated as ready, and either choice only closes it.
+    if (hasOwnBuyerId(outputText, account?.discord_id)) {
+      setOwnIdWarning({ isOpen: true, context: "extract" });
+    }
   };
 
   const copyExtracted = () => {
@@ -582,6 +626,16 @@ export default function BulkImportPage() {
           )}
         </div>
       </div>
+
+      <ConfirmDialog
+        isOpen={ownIdWarning.isOpen}
+        onClose={handleOwnIdWarningClose}
+        onConfirm={handleOwnIdWarningConfirm}
+        title={OWN_USER_ID_WARNING.title}
+        message={OWN_USER_ID_WARNING.message}
+        confirmText={OWN_USER_ID_WARNING.confirmText}
+        cancelText={OWN_USER_ID_WARNING.cancelText}
+      />
     </main>
   );
 }

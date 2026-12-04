@@ -7,12 +7,19 @@ import { generateULID } from "../../../../../utils/generateULID.util";
 import { getRedis } from "../../../../../lib/Redis/redis.config";
 import {
   invalidateAccountRedisKey,
+  invalidateRedisKey,
+  invalidateUserRedisKey,
   RedisKeyService,
 } from "../../../../../services/RedisKey.service";
+import {
+  isValidDiscordId,
+  normalizeDiscordId,
+} from "../../../../../utils/Dashboard/ownUserId.util";
 
 interface AccountRow extends RowDataPacket {
   id: string;
   name: string;
+  discord_id: string | null;
   game_type: "SOFI" | "KARUTA";
   created_at: string;
 }
@@ -32,6 +39,7 @@ interface AccountOverview {
   account: {
     id: string;
     name: string;
+    discord_id: string | null;
     game_type: "SOFI" | "KARUTA";
     created_at: string;
   };
@@ -106,7 +114,7 @@ export async function GET(
     // ── Cache miss (or forced) → hit DB ─────────────────────────────────
     // 2. Fetch Account Details
     const [rows] = await pool.execute<AccountRow[]>(
-      `SELECT id, name, game_type, created_at
+      `SELECT id, name, discord_id, game_type, created_at
          FROM accounts
         WHERE id = ? AND user_id = ?
         LIMIT 1`,
@@ -178,6 +186,7 @@ export async function GET(
       account: {
         id: account.id,
         name: account.name,
+        discord_id: account.discord_id ?? null,
         game_type: account.game_type,
         created_at: account.created_at,
       },
@@ -229,6 +238,14 @@ export async function PUT(
     const body = await req.json().catch(() => ({}));
     const name = String(body?.name ?? "").trim();
 
+    // Optional per-account Discord user ID. Omitted → leave unchanged;
+    // empty/null → clear to NULL; non-empty → must be numeric.
+    const hasDiscordId = Object.prototype.hasOwnProperty.call(
+      body ?? {},
+      "discord_id",
+    );
+    const discordId = hasDiscordId ? normalizeDiscordId(body?.discord_id) : "";
+
     if (!name) {
       return NextResponse.json(
         { ok: false, error: "Account name is required" },
@@ -238,6 +255,12 @@ export async function PUT(
     if (name.length > 255) {
       return NextResponse.json(
         { ok: false, error: "Account name is too long" },
+        { status: 400 },
+      );
+    }
+    if (discordId && !isValidDiscordId(discordId)) {
+      return NextResponse.json(
+        { ok: false, error: "User ID must contain digits only" },
         { status: 400 },
       );
     }
@@ -268,10 +291,17 @@ export async function PUT(
       );
     }
 
-    await pool.execute("UPDATE accounts SET name = ? WHERE id = ?", [
-      name,
-      accountId,
-    ]);
+    if (hasDiscordId) {
+      await pool.execute(
+        "UPDATE accounts SET name = ?, discord_id = ? WHERE id = ?",
+        [name, discordId || null, accountId],
+      );
+    } else {
+      await pool.execute("UPDATE accounts SET name = ? WHERE id = ?", [
+        name,
+        accountId,
+      ]);
+    }
 
     await pool.execute(
       `INSERT INTO audit_logs (id, user_id, account_id, action, entity_type, description)
@@ -280,13 +310,15 @@ export async function PUT(
         generateULID({ prefix: "log", separator: "_", maxLength: 40 }),
         userId,
         accountId,
-        `Account renamed to "${name}"`,
+        `Account "${name}" updated`,
       ],
     );
 
-    // Bust account overview — `name` is part of the cached payload.
+    // Bust account overview (name / user ID are cached) and the account
+    // list (the row shows both) so the edit is visible immediately.
     try {
       await invalidateAccountRedisKey(accountId);
+      await invalidateUserRedisKey("accountsList", userId);
     } catch (cacheErr) {
       console.error(
         "PUT /api/accounts/[id] cache invalidate failed:",
@@ -294,7 +326,14 @@ export async function PUT(
       );
     }
 
-    return NextResponse.json({ ok: true, account: { id: accountId, name } });
+    return NextResponse.json({
+      ok: true,
+      account: {
+        id: accountId,
+        name,
+        discord_id: hasDiscordId ? discordId || null : undefined,
+      },
+    });
   } catch (err) {
     console.error("PUT /api/accounts/[id] failed:", err);
     return NextResponse.json(
@@ -356,9 +395,12 @@ export async function DELETE(
       ],
     );
 
-    // Bust caches — account is gone, overview must not be served.
+    // Bust caches — the overview must not be served for a deleted account,
+    // and the owner's account list + global count must stop including it.
     try {
       await invalidateAccountRedisKey(accountId);
+      await invalidateUserRedisKey("accountsList", userId);
+      await invalidateRedisKey("totalAccounts");
     } catch (cacheErr) {
       console.error(
         "DELETE /api/accounts/[id] cache invalidate failed:",
