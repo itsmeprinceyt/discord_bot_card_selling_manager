@@ -59,9 +59,9 @@ export default function ConfirmDialog({
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4">
       <div className="w-full max-w-sm rounded-2xl border border-neutral-800 bg-neutral-900 p-6">
         <h2 className="text-base font-semibold text-neutral-100">{title}</h2>
-        <p className="mt-2 whitespace-pre-line text-sm leading-relaxed text-neutral-400">
+        <div className="mt-2 whitespace-pre-line text-sm leading-relaxed text-neutral-400">
           {message}
-        </p>
+        </div>
         <div className="mt-6 flex gap-2">
           <button
             type="button"

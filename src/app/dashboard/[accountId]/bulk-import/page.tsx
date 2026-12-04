@@ -23,8 +23,8 @@ import {
   cleanBulkLine,
 } from "../../../../utils/Dashboard/bulkImportParser";
 import {
-  buildOwnUserIdLinesMessage,
   findOwnBuyerIdLines,
+  formatOwnUserIdLine,
   OwnUserIdLine,
   OWN_USER_ID_WARNING,
 } from "../../../../utils/Dashboard/ownUserId.util";
@@ -583,23 +583,23 @@ export default function BulkImportPage() {
               />
               {ownIdLines.length > 0 && (
                 <div className="mt-2 space-y-1 rounded-lg border border-red-500/20 bg-red-500/10 p-3">
-                  <p className="text-xs font-medium text-red-300">
+                  <p className="text-xs font-medium text-red-500">
                     Your user ID appears on{" "}
                     {ownIdLines.length === 1
                       ? "this line"
                       : `${ownIdLines.length} lines`}
                     :
                   </p>
-                  {buildOwnUserIdLinesMessage(ownIdLines)
-                    .split("\n")
-                    .map((line, i) => (
+                  <div className="max-h-32 space-y-1 overflow-y-auto">
+                    {ownIdLines.map((line) => (
                       <p
-                        key={i}
-                        className="break-all font-mono text-xs text-red-400"
+                        key={line.lineNumber}
+                        className="break-all font-mono text-xs text-red-500"
                       >
-                        {line}
+                        {formatOwnUserIdLine(line)}
                       </p>
                     ))}
+                  </div>
                 </div>
               )}
             </div>
@@ -670,13 +670,27 @@ export default function BulkImportPage() {
         onConfirm={handleOwnIdWarningConfirm}
         title={OWN_USER_ID_WARNING.title}
         message={
-          ownIdWarning.lines.length > 0
-            ? `${OWN_USER_ID_WARNING.message}\n\n${
-                ownIdWarning.context === "extract"
-                  ? "In the extracted output:"
-                  : "In the import text:"
-              }\n${buildOwnUserIdLinesMessage(ownIdWarning.lines)}`
-            : OWN_USER_ID_WARNING.message
+          ownIdWarning.lines.length > 0 ? (
+            <>
+              {OWN_USER_ID_WARNING.message}
+              {"\n\n"}
+              {ownIdWarning.context === "extract"
+                ? "In the extracted output:"
+                : "In the import text:"}
+              <div className="mt-1 max-h-40 space-y-1 overflow-y-auto rounded-md border border-red-500/20 bg-red-500/10 p-2">
+                {ownIdWarning.lines.map((line) => (
+                  <p
+                    key={line.lineNumber}
+                    className="break-all font-mono text-xs text-red-500"
+                  >
+                    {formatOwnUserIdLine(line)}
+                  </p>
+                ))}
+              </div>
+            </>
+          ) : (
+            OWN_USER_ID_WARNING.message
+          )
         }
         confirmText={OWN_USER_ID_WARNING.confirmText}
         cancelText={OWN_USER_ID_WARNING.cancelText}
