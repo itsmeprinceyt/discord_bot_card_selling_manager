@@ -8,6 +8,11 @@ import toast from "react-hot-toast";
 import ConfirmDialog from "../../../(components)/ConfirmDialog";
 import getAxiosErrorMessage from "../../../../utils/Auth/Auth.AxiosHelper";
 import SkeletonBlock from "../../../(components)/SkeletonBlock";
+import {
+  formatTradeSummaryCopy,
+  pickTradeCopyStyle,
+  type TradeCopyStyle,
+} from "../../../../utils/Dashboard/tradeCopyFormat";
 
 interface Tier {
   price_tier: number;
@@ -304,12 +309,18 @@ export default function TradeSheetPage() {
       .join(", ");
   };
 
-  const getBuyerFormattedText = (buyer: Buyer) => {
-    const codes = getBuyerCards(buyer).join(", ");
+  const getBuyerFormattedText = (buyer: Buyer, style?: TradeCopyStyle) => {
+    const cards = getBuyerCards(buyer);
+    const codes = cards.join(", ");
     if (copyFormat === "codes")
       return `${formatDiscordId(buyer.discord_id)} ${codes}`;
     if (copyFormat === "summary")
-      return `${formatDiscordId(buyer.discord_id)} ${codes} ( ${getBuyerSummary(buyer)} )`;
+      return formatTradeSummaryCopy(
+        buyer.discord_id,
+        cards,
+        getBuyerSummary(buyer),
+        style ?? pickTradeCopyStyle(),
+      );
     return formatDiscordId(buyer.discord_id);
   };
 
@@ -321,10 +332,19 @@ export default function TradeSheetPage() {
 
   const copyAllBuyers = () => {
     const filteredBuyers = getFilteredBuyers();
-    const text =
-      copyFormat === "ping"
-        ? filteredBuyers.map((b) => formatDiscordId(b.discord_id)).join(" ")
-        : filteredBuyers.map((b) => getBuyerFormattedText(b)).join("\n");
+
+    let text: string;
+    if (copyFormat === "ping") {
+      text = filteredBuyers.map((b) => formatDiscordId(b.discord_id)).join(" ");
+    } else if (copyFormat === "summary") {
+      // One layout + silver spelling for the whole clipboard content.
+      const style = pickTradeCopyStyle();
+      text = filteredBuyers
+        .map((b) => getBuyerFormattedText(b, style))
+        .join("\n");
+    } else {
+      text = filteredBuyers.map((b) => getBuyerFormattedText(b)).join("\n");
+    }
 
     navigator.clipboard.writeText(text);
     setCopiedAll(true);
