@@ -22,6 +22,7 @@ const IPV6_REGEX = /^([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}$/;
 
 const PROXY_IP_HEADERS = [
   "cf-connecting-ip", // Cloudflare
+  "x-vercel-forwarded-for", // Vercel edge
   "x-real-ip", // Nginx, Apache
   "x-forwarded-for", // Standard proxy header
   "x-client-ip", // Custom headers
@@ -82,10 +83,12 @@ export function getClientIpFromHeaders(
       if (!value) continue;
 
       // x-forwarded-for can contain a chain: "client, proxy1, proxy2".
-      if (header === "x-forwarded-for") {
+      // The left-most entry can be supplied by the client, so use the
+      // right-most valid entry (added by the closest trusted proxy).
+      if (header === "x-forwarded-for" || header === "x-vercel-forwarded-for") {
         const ips = value.split(",").map((ip) => ip.trim());
-        for (const ip of ips) {
-          const validIp = getValidIp(ip);
+        for (let i = ips.length - 1; i >= 0; i--) {
+          const validIp = getValidIp(ips[i]);
           if (validIp) return validIp.toLowerCase();
         }
         continue;

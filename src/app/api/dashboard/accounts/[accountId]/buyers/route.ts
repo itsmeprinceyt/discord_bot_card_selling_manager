@@ -45,8 +45,9 @@ export async function GET(
     }
 
     const { searchParams } = new URL(req.url);
-    const discordId = searchParams.get("discord_id");
-    const search = searchParams.get("search") || "";
+    const rawDiscordId = searchParams.get("discord_id") || "";
+    const discordId = rawDiscordId.slice(0, 64);
+    const search = (searchParams.get("search") || "").slice(0, 255);
     const page = Math.max(1, parseInt(searchParams.get("page") || "1", 10));
     const limit = 20;
 

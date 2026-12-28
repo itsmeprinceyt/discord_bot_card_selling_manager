@@ -7,6 +7,7 @@ import { getPool } from "../../../../../../../lib/Database/main.db";
 import { generateULID } from "../../../../../../../utils/generateULID.util";
 import { getRedis } from "../../../../../../../lib/Redis/redis.config";
 import { RedisKeyService } from "../../../../../../../services/RedisKey.service";
+import { getValidCurrencies } from "../../../../../../../utils/Dashboard/accountLabels";
 
 export async function PATCH(
   req: Request,
@@ -28,6 +29,21 @@ export async function PATCH(
     const { price_tier, currency_type } = body ?? {};
 
     const pool = await getPool();
+
+    // Ownership check — the account must belong to the logged-in user.
+    const [ownedAccounts] = await pool.execute<RowDataPacket[]>(
+      "SELECT id, game_type FROM accounts WHERE id = ? AND user_id = ? LIMIT 1",
+      [accountId, userId],
+    );
+    if (ownedAccounts.length === 0) {
+      return NextResponse.json(
+        { ok: false, error: "Account not found" },
+        { status: 404 },
+      );
+    }
+    const accountGameType = ownedAccounts[0].game_type as
+      | "SOFI"
+      | "KARUTA";
 
     const [cards] = await pool.execute<RowDataPacket[]>(
       "SELECT card_code, price_tier, currency_type FROM cards WHERE id = ? AND account_id = ? LIMIT 1",
@@ -55,6 +71,16 @@ export async function PATCH(
     const hasCurrency =
       typeof currency_type === "string" && currency_type.trim().length > 0;
 
+    if (hasCurrency) {
+      const validCurrencies = getValidCurrencies(accountGameType);
+      if (!validCurrencies.includes(currency_type.trim())) {
+        return NextResponse.json(
+          { ok: false, error: "Invalid currency type" },
+          { status: 400 },
+        );
+      }
+    }
+
     const updateFields: string[] = [];
     const updateParams: any[] = [];
 
@@ -64,7 +90,7 @@ export async function PATCH(
     }
     if (hasCurrency) {
       updateFields.push("currency_type = ?");
-      updateParams.push(currency_type);
+      updateParams.push(currency_type.trim());
     }
 
     if (updateFields.length === 0) {
@@ -83,7 +109,7 @@ export async function PATCH(
     const oldPrice = Number(card.price_tier);
     const oldCurrency = card.currency_type;
     const newPrice = hasPrice ? parsedPrice : oldPrice;
-    const newCurrency = hasCurrency ? currency_type : oldCurrency;
+    const newCurrency = hasCurrency ? currency_type.trim() : oldCurrency;
 
     const changes: string[] = [];
     if (hasPrice && oldPrice !== newPrice) {

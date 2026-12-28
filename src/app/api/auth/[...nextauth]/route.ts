@@ -168,23 +168,23 @@ const authOptions: NextAuthOptions = {
           [email, googleId],
         );
 
-        const userExists = Array.isArray(rows) && rows.length > 0;
+        const existingUser = Array.isArray(rows) && rows.length > 0 ? rows[0] : null;
 
         /* ---- 3a. Existing user → log in, NO audit log --------------- */
-        if (userExists) {
+        if (existingUser) {
           if (usingSecretCode) {
             await pool.execute(
               `UPDATE users
                SET name = ?, image = ?, google_id = ?, is_admin = TRUE
-               WHERE email = ?`,
-              [name, image, googleId, email],
+               WHERE id = ?`,
+              [name, image, googleId, existingUser.id],
             );
           } else {
             await pool.execute(
               `UPDATE users
                SET name = ?, image = ?, google_id = ?
-               WHERE email = ?`,
-              [name, image, googleId, email],
+               WHERE id = ?`,
+              [name, image, googleId, existingUser.id],
             );
           }
 
@@ -334,7 +334,13 @@ const authOptions: NextAuthOptions = {
      * `/dashboard`.
      */
     async redirect({ url, baseUrl }) {
-      if (url.startsWith(baseUrl)) return url;
+      try {
+        const base = new URL(baseUrl);
+        const target = new URL(url, baseUrl);
+        if (target.origin === base.origin) return target.toString();
+      } catch {
+        // fall through to default
+      }
       return baseUrl + "/";
     },
   },

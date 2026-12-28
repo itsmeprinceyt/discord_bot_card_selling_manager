@@ -42,9 +42,13 @@ export async function GET(
     }
 
     const { searchParams } = new URL(req.url);
-    const cardCode = searchParams.get("card_code");
-    const search = searchParams.get("search") || "";
-    const status = searchParams.get("status") || "";
+    const rawCardCode = searchParams.get("card_code") || "";
+    const cardCode = rawCardCode.slice(0, 255);
+    const search = (searchParams.get("search") || "").slice(0, 255);
+    const rawStatus = searchParams.get("status") || "";
+    const status = ["PENDING", "TRADED", "CANCELLED"].includes(rawStatus)
+      ? rawStatus
+      : "";
     const page = Math.max(1, parseInt(searchParams.get("page") || "1", 10));
     const limit = 100;
 
