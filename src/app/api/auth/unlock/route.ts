@@ -87,9 +87,10 @@ export async function POST(req: Request) {
     const state = await unlockAttempts.getState(ip);
     if (state.blocked) return lockedResponse(state.retryAfterSeconds);
 
-    const { code } = await req.json();
+    const body = await req.json().catch(() => null);
+    const code = body?.code;
 
-    if (typeof code !== "string" || !code) {
+    if (typeof code !== "string" || !code || code.length > 255) {
       return NextResponse.json({ ok: false }, { status: 400 });
     }
 

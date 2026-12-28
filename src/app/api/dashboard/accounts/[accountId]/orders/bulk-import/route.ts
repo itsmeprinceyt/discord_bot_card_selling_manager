@@ -40,12 +40,32 @@ export async function POST(
       );
     }
 
-    const body = await req.json();
-    const { rawText, currency_type } = body;
+    const body = await req.json().catch(() => null);
+    const { rawText, currency_type } = body ?? {};
 
-    if (!rawText) {
+    if (typeof rawText !== "string" || !rawText.trim()) {
       return NextResponse.json(
         { ok: false, error: "No data provided" },
+        { status: 400 },
+      );
+    }
+
+    const MAX_IMPORT_CHARS = 200_000;
+    const MAX_IMPORT_LINES = 2_000;
+    if (rawText.length > MAX_IMPORT_CHARS) {
+      return NextResponse.json(
+        { ok: false, error: "Import text is too large" },
+        { status: 413 },
+      );
+    }
+
+    const allLines = rawText
+      .split("\n")
+      .map((l: string) => l.trim())
+      .filter(Boolean);
+    if (allLines.length > MAX_IMPORT_LINES) {
+      return NextResponse.json(
+        { ok: false, error: `Too many lines (max ${MAX_IMPORT_LINES})` },
         { status: 400 },
       );
     }
@@ -77,10 +97,7 @@ export async function POST(
       errorDetails: [] as string[],
     };
 
-    const lines = rawText
-      .split("\n")
-      .map((l: string) => l.trim())
-      .filter(Boolean);
+    const lines = allLines;
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
@@ -95,6 +112,17 @@ export async function POST(
       const [discord_id, card_code_raw, price_tier_raw] = parts;
       const card_code = card_code_raw.toLowerCase();
       const price_tier = parseInt(price_tier_raw, 10);
+
+      if (card_code.length > 255) {
+        result.errors++;
+        result.errorDetails.push(`Line ${i + 1}: Card code is too long`);
+        continue;
+      }
+      if (discord_id.length > 32) {
+        result.errors++;
+        result.errorDetails.push(`Line ${i + 1}: Discord ID is too long`);
+        continue;
+      }
 
       if (isNaN(price_tier) || price_tier <= 0) {
         result.errors++;
