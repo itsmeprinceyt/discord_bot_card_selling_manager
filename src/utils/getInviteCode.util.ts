@@ -1,6 +1,16 @@
+import { timingSafeEqual } from "crypto";
 import type { RowDataPacket } from "mysql2";
 import { getPool } from "../lib/Database/main.db";
 import { generateULID } from "./generateULID.util";
+
+/** Constant-time string comparison that is safe against length leaks. */
+function safeEqual(input: string, expected: string): boolean {
+  if (!input || !expected) return false;
+  const a = Buffer.from(input, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
 
 interface InviteCodeRow extends RowDataPacket {
   code: string;
@@ -49,11 +59,15 @@ export type InviteCodeMatch = "secret" | "db" | null;
  * ```
  */
 export async function matchInviteCode(input: string): Promise<InviteCodeMatch> {
+  if (typeof input !== "string" || !input || input.length > 512) {
+    return null;
+  }
+
   const pool = await getPool();
 
   // ---- Priority 1: env secret ----
   const secret = process.env.SECRET_LOGIN_CODE;
-  if (secret && secret.length > 0 && input === secret) {
+  if (secret && secret.length > 0 && safeEqual(input, secret)) {
     return "secret";
   }
 
@@ -67,7 +81,7 @@ export async function matchInviteCode(input: string): Promise<InviteCodeMatch> {
       Array.isArray(rows) &&
       rows.length > 0 &&
       rows[0].code &&
-      input === rows[0].code
+      safeEqual(input, rows[0].code)
     ) {
       return "db";
     }

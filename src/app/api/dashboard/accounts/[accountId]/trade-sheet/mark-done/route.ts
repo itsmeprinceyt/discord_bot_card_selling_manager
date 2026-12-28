@@ -25,12 +25,29 @@ export async function POST(
       );
     }
 
-    const body = await req.json();
-    const { order_ids, delete_from_discord } = body;
+    const body = await req.json().catch(() => null);
+    const order_ids = body?.order_ids;
+    const delete_from_discord = Boolean(body?.delete_from_discord);
 
-    if (!order_ids || order_ids.length === 0) {
+    if (!Array.isArray(order_ids) || order_ids.length === 0) {
       return NextResponse.json(
         { ok: false, error: "No order IDs provided" },
+        { status: 400 },
+      );
+    }
+    if (order_ids.length > 500) {
+      return NextResponse.json(
+        { ok: false, error: "Too many order IDs" },
+        { status: 400 },
+      );
+    }
+    if (
+      !order_ids.every(
+        (id: unknown) => typeof id === "string" && id.length > 0 && id.length <= 64,
+      )
+    ) {
+      return NextResponse.json(
+        { ok: false, error: "Invalid order IDs" },
         { status: 400 },
       );
     }

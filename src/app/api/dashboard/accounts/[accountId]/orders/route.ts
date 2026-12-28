@@ -57,13 +57,25 @@ export async function POST(
       .toLowerCase();
     const tier = Number(price_tier);
 
-    if (!trimDiscord || !trimCode || !tier) {
+    if (!trimDiscord || !trimCode || !price_tier) {
       return NextResponse.json(
         { ok: false, error: "All fields are required" },
         { status: 400 },
       );
     }
-    if (tier <= 0) {
+    if (!/^\d{1,32}$/.test(trimDiscord)) {
+      return NextResponse.json(
+        { ok: false, error: "Discord ID must contain digits only" },
+        { status: 400 },
+      );
+    }
+    if (trimCode.length > 255) {
+      return NextResponse.json(
+        { ok: false, error: "Card code is too long" },
+        { status: 400 },
+      );
+    }
+    if (!Number.isFinite(tier) || tier <= 0) {
       return NextResponse.json(
         { ok: false, error: "Price tier must be a positive number" },
         { status: 400 },

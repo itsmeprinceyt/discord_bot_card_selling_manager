@@ -31,12 +31,23 @@ export async function POST(
       );
     }
 
-    const body = await req.json();
-    const { card_id, completed_cards, delete_from_discord } = body ?? {};
+    const body = await req.json().catch(() => null);
+    const card_id = body?.card_id;
+    const completed_cards = body?.completed_cards;
+    const delete_from_discord = Boolean(body?.delete_from_discord);
 
-    if (!card_id) {
+    if (typeof card_id !== "string" || !card_id || card_id.length > 64) {
       return NextResponse.json(
         { ok: false, error: "card_id is required" },
+        { status: 400 },
+      );
+    }
+    if (
+      completed_cards !== undefined &&
+      (typeof completed_cards !== "string" || completed_cards.length > 500)
+    ) {
+      return NextResponse.json(
+        { ok: false, error: "Invalid completed_cards value" },
         { status: 400 },
       );
     }

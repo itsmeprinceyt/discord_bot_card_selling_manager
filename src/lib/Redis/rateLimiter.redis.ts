@@ -141,14 +141,14 @@ export class RateLimiter {
       
       -- Increment counter
       if count == 0 then
-        redis.call('SET', limitKey, 1, 'PX', math.ceil(windowMs / 1000))
+        redis.call('SET', limitKey, 1, 'PX', math.ceil(windowMs))
       else
         redis.call('INCR', limitKey)
       end
       
       -- Update TTL if needed
       if ttl <= 0 then
-        redis.call('EXPIRE', limitKey, math.ceil(windowMs / 1000))
+        redis.call('PEXPIRE', limitKey, math.ceil(windowMs))
       end
       
       local newCount = count + 1
